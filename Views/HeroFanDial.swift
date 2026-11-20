@@ -43,16 +43,14 @@ struct HeroFanDial: View {
                 }
                 
                 // Slider
+                let sliderLower = Double(fan.minSpeed)
+                let sliderUpper = Double(max(fan.maxSpeed, fan.minSpeed + 1))
                 Slider(
                     value: $sliderVal,
-                    in: Double(fan.minSpeed)...Double(fan.maxSpeed),
+                    in: sliderLower...sliderUpper,
                     onEditingChanged: { editing in
                         isEditingSlider = editing
-                        if editing {
-                            if fan.mode != .forced {
-                                viewModel.changeFanMode(fanId: fan.id, mode: .forced)
-                            }
-                        } else {
+                        if !editing {
                             viewModel.changeFanSpeed(fanId: fan.id, speed: Int(sliderVal))
                         }
                     }
@@ -112,30 +110,13 @@ struct HeroFanDial: View {
         }
     }
     
-    var rpmColor: Color {
-        let ratio = Double(animatableSpeed) / Double(fan.maxSpeed > 0 ? fan.maxSpeed : 6000)
-        if ratio > 0.75 {
-            return .orange
-        } else if ratio > 0.4 {
-            return .teal
-        } else {
-            return .blue
-        }
-    }
-    
-    var speedPercentage: Double {
-        let range = Double(fan.maxSpeed - fan.minSpeed)
-        guard range > 0 else { return 0 }
-        return ((sliderVal - Double(fan.minSpeed)) / range) * 100.0
-    }
-    
     func getSpeedForPercentage(_ pct: Double) -> Double {
         let range = Double(fan.maxSpeed - fan.minSpeed)
         return Double(fan.minSpeed) + range * pct
     }
     
     func presetButton(title: String, isAuto: Bool = false, val: Double = 0) -> some View {
-        let isActive = isAuto ? (fan.mode == .automatic) : (fan.mode == .forced && abs(sliderVal - val) <= 2.0)
+        let isActive = isAuto ? fan.mode.isAutomatic : (fan.mode == .forced && abs(sliderVal - val) <= 2.0)
         
         return Button(action: {
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
