@@ -108,25 +108,35 @@ internal struct SMCVal_t {
 }
 
 extension FourCharCode {
-    init(fromString str: String) {
-        precondition(str.count == 4)
+    init?(fromString str: String) {
+        let utf8 = str.utf8
+        guard utf8.count == 4 else { return nil }
 
-        self = str.utf8.reduce(0) { sum, character in
-            return sum << 8 | UInt32(character)
+        self = utf8.reduce(0) { sum, byte in
+            return sum << 8 | UInt32(byte)
         }
     }
 
     func toString() -> String {
-        return String(describing: UnicodeScalar(self >> 24 & 0xff)!) +
-               String(describing: UnicodeScalar(self >> 16 & 0xff)!) +
-               String(describing: UnicodeScalar(self >> 8  & 0xff)!) +
-               String(describing: UnicodeScalar(self       & 0xff)!)
+        let bytes: [UInt8] = [
+            UInt8((self >> 24) & 0xff),
+            UInt8((self >> 16) & 0xff),
+            UInt8((self >> 8) & 0xff),
+            UInt8(self & 0xff)
+        ]
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 
 extension UInt16 {
     init(bytes: (UInt8, UInt8)) {
         self = UInt16(bytes.0) << 8 | UInt16(bytes.1)
+    }
+}
+
+extension Int16 {
+    init(bytes: (UInt8, UInt8)) {
+        self = Int16(bitPattern: UInt16(bytes: bytes))
     }
 }
 
@@ -157,8 +167,15 @@ extension Float {
 
 public class SMC {
     public static let shared = SMC()
+    private struct CachedKeyInfo {
+        let dataSize: IOByteCount32
+        let dataType: String
+    }
+
+    private let lock = NSRecursiveLock()
     private var conn: io_connect_t = 0
     private var _fanModeKeyIsLower: Bool?
+    private var keyInfoCache: [UInt32: CachedKeyInfo] = [:]
 
     public init() {
         var result: kern_return_t
@@ -195,9 +212,12 @@ public class SMC {
     }
 
     public func close() -> kern_return_t {
+        lock.lock()
+        defer { lock.unlock() }
         if conn != 0 {
             let res = IOServiceClose(conn)
             conn = 0
+            keyInfoCache.removeAll(keepingCapacity: false)
             return res
         }
         return kIOReturnSuccess
@@ -229,38 +249,27 @@ public class SMC {
             case SMCDataType.UI32.rawValue:
                 return Double(UInt32(bytes: (val.bytes[0], val.bytes[1], val.bytes[2], val.bytes[3])))
             case SMCDataType.SP1E.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 16384)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 16384.0
             case SMCDataType.SP3C.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 4096)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 4096.0
             case SMCDataType.SP4B.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 2048)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 2048.0
             case SMCDataType.SP5A.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 1024)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 1024.0
             case SMCDataType.SP69.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 512)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 512.0
             case SMCDataType.SP78.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return Double(intValue / 256)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 256.0
             case SMCDataType.SP87.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return Double(intValue / 128)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 128.0
             case SMCDataType.SP96.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return Double(intValue / 64)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 64.0
             case SMCDataType.SPA5.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 32)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 32.0
             case SMCDataType.SPB4.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return Double(intValue / 16)
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 16.0
             case SMCDataType.SPF0.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return intValue
+                return Double(Int16(bytes: (val.bytes[0], val.bytes[1])))
             case SMCDataType.FLT.rawValue:
                 let value: Float? = Float(val.bytes)
                 if value != nil {
@@ -316,11 +325,13 @@ public class SMC {
     }
 
     public func fanModeKey(_ id: Int) -> String {
+        lock.lock()
+        defer { lock.unlock() }
         if _fanModeKeyIsLower == nil {
             var probe = SMCVal_t("F0md")
             _fanModeKeyIsLower = read(&probe) == kIOReturnSuccess && probe.dataSize > 0
         }
-        return _fanModeKeyIsLower! ? "F\(id)md" : "F\(id)Md"
+        return (_fanModeKeyIsLower ?? false) ? "F\(id)md" : "F\(id)Md"
     }
 
     public func setFanMode(_ id: Int, mode: FanMode) -> Bool {
@@ -535,21 +546,39 @@ public class SMC {
     // MARK: - Low-Level connection methods
 
     private func read(_ value: UnsafeMutablePointer<SMCVal_t>) -> kern_return_t {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let keyCode = FourCharCode(fromString: value.pointee.key) else {
+            return kIOReturnBadArgument
+        }
+
         var result: kern_return_t = 0
         var input = SMCKeyData_t()
         var output = SMCKeyData_t()
+        input.key = keyCode
 
-        input.key = FourCharCode(fromString: value.pointee.key)
-        input.data8 = SMCKeys.readKeyInfo.rawValue
+        if let cached = keyInfoCache[keyCode] {
+            value.pointee.dataSize = UInt32(cached.dataSize)
+            value.pointee.dataType = cached.dataType
+            input.keyInfo.dataSize = cached.dataSize
+        } else {
+            input.data8 = SMCKeys.readKeyInfo.rawValue
+            result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
+            if result != kIOReturnSuccess {
+                return result
+            }
 
-        result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
-        if result != kIOReturnSuccess {
-            return result
+            let dataSize = output.keyInfo.dataSize
+            let dataType = output.keyInfo.dataType.toString()
+            if dataSize > 0 {
+                keyInfoCache[keyCode] = CachedKeyInfo(dataSize: dataSize, dataType: dataType)
+            }
+            value.pointee.dataSize = UInt32(dataSize)
+            value.pointee.dataType = dataType
+            input.keyInfo.dataSize = dataSize
         }
 
-        value.pointee.dataSize = UInt32(output.keyInfo.dataSize)
-        value.pointee.dataType = output.keyInfo.dataType.toString()
-        input.keyInfo.dataSize = output.keyInfo.dataSize
         input.data8 = SMCKeys.readBytes.rawValue
 
         result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
@@ -557,15 +586,25 @@ public class SMC {
             return result
         }
 
-        memcpy(&value.pointee.bytes, &output.bytes, Int(value.pointee.dataSize))
+        let copySize = min(Int(value.pointee.dataSize), 32)
+        if copySize > 0 {
+            memcpy(&value.pointee.bytes, &output.bytes, copySize)
+        }
         return kIOReturnSuccess
     }
 
     private func write(_ value: SMCVal_t) -> kern_return_t {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let keyCode = FourCharCode(fromString: value.key) else {
+            return kIOReturnBadArgument
+        }
+
         var input = SMCKeyData_t()
         var output = SMCKeyData_t()
 
-        input.key = FourCharCode(fromString: value.key)
+        input.key = keyCode
         input.data8 = SMCKeys.writeBytes.rawValue
         input.keyInfo.dataSize = IOByteCount32(value.dataSize)
         input.bytes = (value.bytes[0], value.bytes[1], value.bytes[2], value.bytes[3], value.bytes[4], value.bytes[5],

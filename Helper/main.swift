@@ -27,7 +27,8 @@ func printHelp() {
     SMC Fan Control Helper CLI
     Usage:
       smc-helper get
-      smc-helper set <fanId> <mode> [<speed>]   (mode: 0 = auto, 1 = manual; speed in RPM)
+      smc-helper set <fanId> <mode> [<speed>]          (mode: 0 = auto, 1 = manual; speed in RPM)
+      smc-helper set-batch <fanId>:<mode>[:<speed>]... (apply multiple fan updates in one process)
       smc-helper reset
     """
     print(help)
@@ -72,14 +73,14 @@ func getStatus() {
         ))
     }
     
-    // Read typical temperature sensors with comprehensive Intel / Apple Silicon fallback list
+    // Prioritize Apple Silicon sensor keys, keeping Intel fallbacks at the end
     let cpuKeys = [
-        "TC0P", "TC0D", "TC0F", "TC1C", "TCAD", "TCBD",
-        "Tp09", "Tp0T", "Tp01", "Tp05", "Tp0D", "Tp0C", "Tp0g", "Tp0h", "Te0S"
+        "Tp09", "Tp0T", "Tp01", "Tp05", "Tp0D", "Tp0C", "Tp0g", "Tp0h", "Te0S",
+        "TC0P", "TC0D", "TC0F", "TC1C", "TCAD", "TCBD"
     ]
     let gpuKeys = [
-        "TG0D", "TG0H", "TG0P",
-        "Tg05", "Tg0j", "Tg0g", "Tg01", "Tg0c"
+        "Tg05", "Tg0j", "Tg0g", "Tg01", "Tg0c",
+        "TG0D", "TG0H", "TG0P"
     ]
     let batteryKeys = [
         "TB0T", "TB1T", "TB2T", "Tw0P", "Ts0P", "Th0H"
@@ -113,43 +114,38 @@ func getStatus() {
     }
 }
 
-func setFan(fanId: Int, mode: Int, speed: Int?) {
+func applyFanSetting(fanId: Int, mode: Int, speed: Int?) -> Bool {
+    guard fanId >= 0 && fanId < 10 else {
+        print("ERROR: Invalid fanId \(fanId) (must be 0...9)")
+        return false
+    }
     let smc = SMC.shared
     
     if mode == 0 {
-        // Automatic mode
         let success = smc.setFanMode(fanId, mode: .automatic)
         if success {
             print("SUCCESS: Fan \(fanId) set to Automatic")
         } else {
             print("ERROR: Failed to set Fan \(fanId) to Automatic")
-            exit(1)
         }
+        return success
     } else if mode == 1 {
-        // Manual mode
-        guard let targetSpeed = speed else {
-            print("ERROR: Speed in RPM is required for manual mode")
-            exit(1)
+        guard let targetSpeed = speed, targetSpeed >= 0 else {
+            print("ERROR: Valid speed in RPM is required for manual mode")
+            return false
         }
         
-        // 1. Set mode to forced
-        let modeSuccess = smc.setFanMode(fanId, mode: .forced)
-        guard modeSuccess else {
-            print("ERROR: Failed to set Fan \(fanId) mode to Manual")
-            exit(1)
-        }
-        
-        // 2. Set speed
+        // setFanSpeed automatically ensures forced mode & Ftst unlock before writing target RPM
         let speedSuccess = smc.setFanSpeed(fanId, speed: targetSpeed)
         if speedSuccess {
             print("SUCCESS: Fan \(fanId) set to Manual (\(targetSpeed) RPM)")
         } else {
             print("ERROR: Failed to set Fan \(fanId) speed to \(targetSpeed) RPM")
-            exit(1)
         }
+        return speedSuccess
     } else {
         print("ERROR: Invalid mode. Use 0 for auto, 1 for manual.")
-        exit(1)
+        return false
     }
 }
 
@@ -176,7 +172,33 @@ func main() {
             exit(1)
         }
         let speed = args.count > 4 ? Int(args[4]) : nil
-        setFan(fanId: fanId, mode: mode, speed: speed)
+        if !applyFanSetting(fanId: fanId, mode: mode, speed: speed) {
+            exit(1)
+        }
+    case "set-batch":
+        guard args.count >= 3 else {
+            print("ERROR: Missing arguments for 'set-batch'")
+            printHelp()
+            exit(1)
+        }
+        var allSucceeded = true
+        for spec in args.dropFirst(2) {
+            let parts = spec.split(separator: ":")
+            guard parts.count >= 2,
+                  let fanId = Int(parts[0]),
+                  let mode = Int(parts[1]) else {
+                print("ERROR: Invalid batch spec '\(spec)'")
+                allSucceeded = false
+                continue
+            }
+            let speed = parts.count >= 3 ? Int(parts[2]) : nil
+            if !applyFanSetting(fanId: fanId, mode: mode, speed: speed) {
+                allSucceeded = false
+            }
+        }
+        if !allSucceeded {
+            exit(1)
+        }
     case "reset":
         let success = SMC.shared.resetFanControl()
         if success {
