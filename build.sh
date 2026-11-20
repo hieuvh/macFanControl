@@ -6,7 +6,16 @@ set -euo pipefail
 APP_NAME="macFanControl"
 APP_EXECUTABLE="macFanControl"
 HELPER_EXECUTABLE="smc-helper"
-SIGNING_IDENTITY="Apple Development: Hieu Vu (356JW5S467)"
+BUILD_CONFIG="${BUILD_CONFIG:-release}"
+SIGNING_IDENTITY="${SIGNING_IDENTITY:-Apple Development: hvhorgz@gmail.com (T652GH995N)}"
+
+if [ "$BUILD_CONFIG" = "debug" ]; then
+    SWIFT_OPT_FLAGS="${SWIFT_OPT_FLAGS:--Onone -g -DDEBUG}"
+    STRIP_BINARIES="${STRIP_BINARIES:-0}"
+else
+    SWIFT_OPT_FLAGS="${SWIFT_OPT_FLAGS:--O -whole-module-optimization -DRELEASE}"
+    STRIP_BINARIES="${STRIP_BINARIES:-1}"
+fi
 
 # Check if the identity exists, otherwise fallback to an available identity or ad-hoc
 if ! security find-identity -v -p codesigning | grep -q "$SIGNING_IDENTITY"; then
@@ -41,6 +50,7 @@ HELPER_SOURCES=(
 
 APP_SOURCES=(
     Core/SMC.swift
+    Core/SystemContextMonitor.swift
     Models/*.swift
     ViewModels/*.swift
     Views/*.swift
@@ -63,7 +73,7 @@ create_universal_binary() {
     chmod +x "$output"
 }
 
-echo "=== Building Fan Control App Bundle ==="
+echo "=== Building Fan Control App Bundle ($BUILD_CONFIG) ==="
 echo "Deployment target: macOS $MACOS_DEPLOYMENT_TARGET"
 echo "Architectures: $ARCHS"
 
@@ -81,15 +91,21 @@ for arch in $ARCHS; do
 
     mkdir -p "$arch_dir"
 
-    echo "Compiling $HELPER_EXECUTABLE for $arch..."
+    echo "Compiling $HELPER_EXECUTABLE for $arch ($SWIFT_OPT_FLAGS)..."
+    # shellcheck disable=SC2086
     swiftc \
+        $SWIFT_OPT_FLAGS \
+        -Xlinker -dead_strip \
         -target "$target" \
         -sdk "$SDK_PATH" \
         -o "$helper_output" \
         "${HELPER_SOURCES[@]}"
 
-    echo "Compiling $APP_EXECUTABLE for $arch..."
+    echo "Compiling $APP_EXECUTABLE for $arch ($SWIFT_OPT_FLAGS)..."
+    # shellcheck disable=SC2086
     swiftc \
+        $SWIFT_OPT_FLAGS \
+        -Xlinker -dead_strip \
         -parse-as-library \
         -target "$target" \
         -sdk "$SDK_PATH" \
@@ -97,6 +113,7 @@ for arch in $ARCHS; do
         -framework Cocoa \
         -framework SwiftUI \
         -framework IOKit \
+        -framework UserNotifications \
         "${APP_SOURCES[@]}"
 
     helper_slices+=("$helper_output")
@@ -106,6 +123,12 @@ done
 echo "Creating app bundle binaries..."
 create_universal_binary "$MACOS_DIR/$HELPER_EXECUTABLE" "${helper_slices[@]}"
 create_universal_binary "$MACOS_DIR/$APP_EXECUTABLE" "${app_slices[@]}"
+
+if [ "$STRIP_BINARIES" = "1" ]; then
+    echo "Stripping release binaries..."
+    strip -x "$MACOS_DIR/$HELPER_EXECUTABLE"
+    strip -x "$MACOS_DIR/$APP_EXECUTABLE"
+fi
 
 echo "Writing Info.plist..."
 cat <<EOF > "$CONTENTS_DIR/Info.plist"
@@ -131,30 +154,50 @@ cat <<EOF > "$CONTENTS_DIR/Info.plist"
     <string>AppIcon.icns</string>
     <key>LSUIElement</key>
     <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.utility.macfancontrol</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>macfancontrol</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF
 
 if [ -f "app_icon.png" ]; then
-    echo "Creating AppIcon.icns..."
-    iconset_dir="$BUILD_DIR/AppIcon.iconset"
-    rm -rf "$iconset_dir"
-    mkdir -p "$iconset_dir"
+    cached_icns="$BUILD_DIR/AppIcon.icns"
+    if [ ! -f "$cached_icns" ] || [ "app_icon.png" -nt "$cached_icns" ]; then
+        echo "Creating AppIcon.icns..."
+        iconset_dir="$BUILD_DIR/AppIcon.iconset"
+        rm -rf "$iconset_dir"
+        mkdir -p "$iconset_dir"
 
-    sips -s format png -z 16 16 app_icon.png --out "$iconset_dir/icon_16x16.png" >/dev/null
-    sips -s format png -z 32 32 app_icon.png --out "$iconset_dir/icon_16x16@2x.png" >/dev/null
-    sips -s format png -z 32 32 app_icon.png --out "$iconset_dir/icon_32x32.png" >/dev/null
-    sips -s format png -z 64 64 app_icon.png --out "$iconset_dir/icon_32x32@2x.png" >/dev/null
-    sips -s format png -z 128 128 app_icon.png --out "$iconset_dir/icon_128x128.png" >/dev/null
-    sips -s format png -z 256 256 app_icon.png --out "$iconset_dir/icon_128x128@2x.png" >/dev/null
-    sips -s format png -z 256 256 app_icon.png --out "$iconset_dir/icon_256x256.png" >/dev/null
-    sips -s format png -z 512 512 app_icon.png --out "$iconset_dir/icon_256x256@2x.png" >/dev/null
-    sips -s format png -z 512 512 app_icon.png --out "$iconset_dir/icon_512x512.png" >/dev/null
-    sips -s format png -z 1024 1024 app_icon.png --out "$iconset_dir/icon_512x512@2x.png" >/dev/null
+        sips -s format png -z 16 16 app_icon.png --out "$iconset_dir/icon_16x16.png" >/dev/null
+        sips -s format png -z 32 32 app_icon.png --out "$iconset_dir/icon_16x16@2x.png" >/dev/null
+        sips -s format png -z 32 32 app_icon.png --out "$iconset_dir/icon_32x32.png" >/dev/null
+        sips -s format png -z 64 64 app_icon.png --out "$iconset_dir/icon_32x32@2x.png" >/dev/null
+        sips -s format png -z 128 128 app_icon.png --out "$iconset_dir/icon_128x128.png" >/dev/null
+        sips -s format png -z 256 256 app_icon.png --out "$iconset_dir/icon_128x128@2x.png" >/dev/null
+        sips -s format png -z 256 256 app_icon.png --out "$iconset_dir/icon_256x256.png" >/dev/null
+        sips -s format png -z 512 512 app_icon.png --out "$iconset_dir/icon_256x256@2x.png" >/dev/null
+        sips -s format png -z 512 512 app_icon.png --out "$iconset_dir/icon_512x512.png" >/dev/null
+        sips -s format png -z 1024 1024 app_icon.png --out "$iconset_dir/icon_512x512@2x.png" >/dev/null
 
-    if ! iconutil -c icns "$iconset_dir" -o "$RESOURCES_DIR/AppIcon.icns"; then
-        echo "Warning: unable to create AppIcon.icns. App bundle will use the default generic icon."
-        rm -f "$RESOURCES_DIR/AppIcon.icns"
+        if ! iconutil -c icns "$iconset_dir" -o "$cached_icns"; then
+            echo "Warning: unable to create AppIcon.icns. App bundle will use the default generic icon."
+            rm -f "$cached_icns"
+        fi
+    else
+        echo "Using cached AppIcon.icns..."
+    fi
+
+    if [ -f "$cached_icns" ]; then
+        cp "$cached_icns" "$RESOURCES_DIR/AppIcon.icns"
     fi
 else
     echo "Warning: app_icon.png not found. App bundle will have default generic icon."
