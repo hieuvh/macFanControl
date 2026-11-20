@@ -59,7 +59,7 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 600, idealWidth: 800, minHeight: 500, idealHeight: 650)
+        .frame(minWidth: 720, idealWidth: 880, minHeight: 540, idealHeight: 680)
         .background(Color(red: 0.04, green: 0.04, blue: 0.05))
         .background(WindowAccessor { window in
             window.identifier = NSUserInterfaceItemIdentifier("main-window")

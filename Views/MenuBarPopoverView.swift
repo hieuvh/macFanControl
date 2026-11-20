@@ -5,7 +5,26 @@ struct MenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
     
     var body: some View {
-        VStack(spacing: 15) {
+        VStack(spacing: 12) {
+            // Emergency Alert Banner
+            if viewModel.isEmergencyOverrideActive {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.red)
+                    Text(viewModel.emergencyReason ?? "Emergency cooling active (100%)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.22))
+                .cornerRadius(8)
+                .padding(.horizontal)
+                .padding(.top, 10)
+            }
+
             // Top Section: Telemetry
             HStack(spacing: 10) {
                 TelemetryCard(temp: viewModel.cpuTemp, label: "CPU")
@@ -13,14 +32,116 @@ struct MenuBarPopoverView: View {
                 TelemetryCard(temp: viewModel.batteryTemp, label: "Battery")
             }
             .padding(.horizontal)
-            .padding(.top, 15)
+            .padding(.top, viewModel.isEmergencyOverrideActive ? 0 : 14)
+
+            // Context Strip: Power + Thermal Pressure + Active Status
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: viewModel.powerSource.iconName)
+                        .font(.system(size: 9))
+                        .foregroundColor(viewModel.powerSource == .ac ? .green : .yellow)
+                    Text(viewModel.powerSource == .ac ? "AC" : (viewModel.powerSource == .battery ? "Battery" : "Power"))
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.05))
+                .cornerRadius(5)
+
+                if viewModel.thermalLevel >= .fair {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(viewModel.thermalLevel >= .critical ? Color.red : (viewModel.thermalLevel == .serious ? Color.orange : Color.yellow))
+                            .frame(width: 5, height: 5)
+                        Text(viewModel.thermalLevel.shortLabel)
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(viewModel.thermalLevel >= .serious ? .orange : .yellow)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.14))
+                    .cornerRadius(5)
+                }
+
+                Spacer()
+
+                Text(viewModel.activeStatusBadge)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(viewModel.coolDown.isActive ? .cyan : .teal)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal)
             
             // Middle Section: Fans / Authorization
             if !viewModel.isAuthorized {
                 AuthorizationRequiredCard(viewModel: viewModel, compact: true)
                     .padding(.horizontal)
             } else {
-                VStack(spacing: 12) {
+                // Quick Profile & Cool-Down Row
+                VStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            miniProfileChip(
+                                title: "Auto",
+                                isActive: viewModel.isPureAutoMode
+                            ) {
+                                viewModel.resetAll()
+                            }
+                            ForEach(viewModel.profiles) { profile in
+                                miniProfileChip(title: profile.name, isActive: viewModel.isProfileEffectivelySelected(profile.id)) {
+                                    viewModel.selectProfile(profile.id)
+                                }
+                            }
+                        }
+                    }
+
+                    // Quick Cool-Down Bar
+                    if viewModel.coolDown.isActive {
+                        HStack {
+                            Image(systemName: "snowflake")
+                                .font(.system(size: 11))
+                                .foregroundColor(.cyan)
+                            Text(viewModel.coolDown.statusText)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan)
+                            Spacer()
+                            Button("Stop") {
+                                viewModel.stopCoolDown()
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .buttonStyle(PlainButtonStyle())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.cyan.opacity(0.25))
+                            .cornerRadius(4)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.cyan.opacity(0.12))
+                        .cornerRadius(7)
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "snowflake")
+                                .font(.system(size: 10))
+                                .foregroundColor(.cyan)
+                            Text("Cool Down:")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            coolDownQuickButton("3m") { viewModel.startCoolDown(durationSeconds: 180) }
+                            coolDownQuickButton("5m") { viewModel.startCoolDown(durationSeconds: 300) }
+                            coolDownQuickButton("≤50°C") { viewModel.startCoolDown(untilCpuBelow: 50) }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.04))
+                        .cornerRadius(7)
+                    }
+                }
+                .padding(.horizontal)
+
+                VStack(spacing: 10) {
                     ForEach(viewModel.fans) { fan in
                         MenuBarFanRow(fan: fan, viewModel: viewModel)
                     }
@@ -94,7 +215,7 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(PlainButtonStyle())
             }
-            .padding(.bottom, 15)
+            .padding(.bottom, 14)
         }
         .frame(width: 320)
         .onAppear {
@@ -103,6 +224,36 @@ struct MenuBarPopoverView: View {
         .onDisappear {
             viewModel.isMenuBarPopoverVisible = false
         }
+    }
+
+    private func miniProfileChip(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(isActive ? .teal : .white.opacity(0.8))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(isActive ? Color.teal.opacity(0.18) : Color.white.opacity(0.06))
+                .cornerRadius(5)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(isActive ? Color.teal.opacity(0.5) : Color.clear, lineWidth: 1)
+                )
+        }
+        .buttonStyle(PlainButtonStyle())
+    }
+
+    private func coolDownQuickButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(.cyan)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.cyan.opacity(0.14))
+                .cornerRadius(4)
+        }
+        .buttonStyle(PlainButtonStyle())
     }
     
     private func openMainWindow() {
@@ -147,13 +298,18 @@ struct MenuBarFanRow: View {
     @ObservedObject var viewModel: FanViewModel
     
     @State private var sliderVal: Double = 0.0
-    @State private var isEditingSlider: Bool = false
     @State private var animatableSpeed: Double = 0.0
     
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                SpinningFanView(currentSpeed: animatableSpeed, maxSpeed: Double(fan.maxSpeed), size: 24, isActive: viewModel.isMenuBarPopoverVisible)
+                SpinningFanView(
+                    currentSpeed: animatableSpeed,
+                    maxSpeed: Double(fan.maxSpeed),
+                    size: 24,
+                    isActive: viewModel.isMenuBarPopoverVisible,
+                    minimumInterval: 1.0 / 30.0
+                )
                 Text(fan.name).fontWeight(.medium)
                 Spacer()
                 HStack(spacing: 2) {
@@ -174,7 +330,7 @@ struct MenuBarFanRow: View {
             }
             .padding(.top, 4)
         }
-        .padding()
+        .padding(12)
         .background(Color.white.opacity(0.05))
         .cornerRadius(8)
         .onAppear {
@@ -182,13 +338,16 @@ struct MenuBarFanRow: View {
             animatableSpeed = Double(fan.currentSpeed)
         }
         .onChange(of: fan.targetSpeed) { newTarget in
-            if !isEditingSlider {
-                sliderVal = Double(newTarget)
-            }
+            sliderVal = Double(newTarget)
         }
         .onChange(of: fan.currentSpeed) { newSpeed in
-            withAnimation(.linear(duration: 1.5)) {
-                animatableSpeed = Double(newSpeed)
+            let target = Double(newSpeed)
+            if newSpeed == 0 || abs(target - animatableSpeed) < 25 {
+                animatableSpeed = target
+            } else {
+                withAnimation(.linear(duration: 1.5)) {
+                    animatableSpeed = target
+                }
             }
         }
     }
@@ -199,7 +358,7 @@ struct MenuBarFanRow: View {
     }
     
     func presetButton(title: String, isAuto: Bool = false, val: Double = 0) -> some View {
-        let isActive = isAuto ? (fan.mode == .automatic) : (fan.mode == .forced && abs(sliderVal - val) <= 2.0)
+        let isActive = isAuto ? fan.mode.isAutomatic : (fan.mode == .forced && abs(sliderVal - val) <= 2.0)
         
         return Button(action: {
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {

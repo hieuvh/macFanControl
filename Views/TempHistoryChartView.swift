@@ -1,24 +1,50 @@
 import SwiftUI
 import Charts
+import AppKit
+import UniformTypeIdentifiers
 
 struct TempHistoryChartView: View {
     let sensor: TriggerRule.SensorType
     let history: [TempRecord]
+    var onExportCSV: (() -> String)? = nil
     let onClose: () -> Void
     
     @State private var hoveredPoint: ChartPoint? = nil
+    @State private var stats: ChartStats = .empty
+    @State private var showRPMOverlay: Bool = true
     
-    struct ChartPoint: Identifiable {
-        let id = UUID()
+    struct ChartPoint: Identifiable, Equatable {
+        let id: UUID
         let time: Date
         let value: Double
+        let fanRPM: Int?
+        var scaledRPM: Double?
     }
+    
+    struct ChartStats {
+        let points: [ChartPoint]
+        let min: Double
+        let max: Double
+        let avg: Double
+        let maxRPM: Int
+        let hasRPMData: Bool
+        
+        static let empty = ChartStats(points: [], min: 0, max: 0, avg: 0, maxRPM: 0, hasRPMData: false)
+    }
+    
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return f
+    }()
     
     var sensorColor: Color {
         switch sensor {
         case .cpu: return .orange
         case .gpu: return .indigo
         case .battery: return .green
+        case .thermalPressure: return .red
         }
     }
     
@@ -27,6 +53,7 @@ struct TempHistoryChartView: View {
         case .cpu: return "cpu"
         case .gpu: return "gauge.with.needle"
         case .battery: return "battery.100.bolt"
+        case .thermalPressure: return "thermometer.high"
         }
     }
     
@@ -35,55 +62,126 @@ struct TempHistoryChartView: View {
         case .cpu: return "CPU"
         case .gpu: return "GPU"
         case .battery: return "Battery"
+        case .thermalPressure: return "Thermal"
         }
     }
     
-    func valueForSensor(_ record: TempRecord) -> Double? {
+    private func valueForSensor(_ record: TempRecord) -> Double? {
         switch sensor {
         case .cpu: return record.cpu
         case .gpu: return record.gpu
         case .battery: return record.battery
+        case .thermalPressure: return nil
         }
     }
     
-    private var timeFormatter: DateFormatter {
-        let f = DateFormatter()
-        f.timeStyle = .short
-        f.dateStyle = .none
-        return f
-    }
-    
-    private func calculateStats() -> (points: [ChartPoint], min: Double, max: Double, avg: Double) {
-        let points = history.compactMap { record -> ChartPoint? in
-            if let val = valueForSensor(record) {
-                return ChartPoint(time: record.timestamp, value: val)
-            }
-            return nil
-        }
+    private func recomputeStats() {
+        var points: [ChartPoint] = []
+        points.reserveCapacity(history.count)
         
-        guard !points.isEmpty else { return ([], 0, 0, 0) }
-        
-        var minVal = points[0].value
-        var maxVal = points[0].value
+        var minVal = Double.greatestFiniteMagnitude
+        var maxVal = -Double.greatestFiniteMagnitude
         var sumVal: Double = 0
-        for pt in points {
-            if pt.value < minVal { minVal = pt.value }
-            if pt.value > maxVal { maxVal = pt.value }
-            sumVal += pt.value
+        var maxRPM = 0
+        var hasRPM = false
+        
+        for record in history {
+            guard let val = valueForSensor(record) else { continue }
+            points.append(ChartPoint(
+                id: record.id,
+                time: record.timestamp,
+                value: val,
+                fanRPM: record.fanRPM,
+                scaledRPM: nil
+            ))
+            if val < minVal { minVal = val }
+            if val > maxVal { maxVal = val }
+            sumVal += val
+            if let rpm = record.fanRPM {
+                hasRPM = true
+                if rpm > maxRPM { maxRPM = rpm }
+            }
         }
-        return (points, minVal, maxVal, sumVal / Double(points.count))
+        
+        guard !points.isEmpty else {
+            stats = .empty
+            hoveredPoint = nil
+            return
+        }
+
+        // Normalize RPM in-place without allocating a second array
+        if hasRPM {
+            let tempSpan = max(maxVal - minVal, 10.0)
+            let rpmCeiling = max(Double(maxRPM), 6000.0)
+            for i in points.indices {
+                if let rpm = points[i].fanRPM {
+                    let ratio = min(max(Double(rpm) / rpmCeiling, 0.0), 1.0)
+                    points[i].scaledRPM = minVal + ratio * tempSpan
+                }
+            }
+        }
+        
+        stats = ChartStats(
+            points: points,
+            min: minVal,
+            max: maxVal,
+            avg: sumVal / Double(points.count),
+            maxRPM: maxRPM,
+            hasRPMData: hasRPM
+        )
+    }
+    
+    /// O(log N) binary search over chronologically sorted chart points.
+    private func nearestPoint(to date: Date, in points: [ChartPoint]) -> ChartPoint? {
+        guard !points.isEmpty else { return nil }
+        let target = date.timeIntervalSinceReferenceDate
+        var low = 0
+        var high = points.count - 1
+        
+        while low < high {
+            let mid = (low + high) / 2
+            if points[mid].time.timeIntervalSinceReferenceDate < target {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        
+        if low == 0 { return points[0] }
+        let prev = points[low - 1]
+        let curr = points[low]
+        let prevDiff = abs(prev.time.timeIntervalSinceReferenceDate - target)
+        let currDiff = abs(curr.time.timeIntervalSinceReferenceDate - target)
+        return prevDiff <= currDiff ? prev : curr
+    }
+    
+    private func updateHover(at x: CGFloat, proxy: ChartProxy) {
+        guard let date: Date = proxy.value(atX: x),
+              let closest = nearestPoint(to: date, in: stats.points) else {
+            return
+        }
+        if hoveredPoint?.id != closest.id {
+            hoveredPoint = closest
+        }
+    }
+
+    private func exportCSV() {
+        guard let generator = onExportCSV else { return }
+        let csvContent = generator()
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "macFanControl-history.csv"
+        if panel.runModal() == .OK, let url = panel.url {
+            try? csvContent.write(to: url, atomically: true, encoding: .utf8)
+        }
     }
     
     var body: some View {
-        let stats = calculateStats()
         let points = stats.points
-        let statsMin = stats.min
-        let statsMax = stats.max
-        let statsAvg = stats.avg
         
         VStack(spacing: 14) {
-            // Header: Title + Sensor Type + Close button
-            HStack {
+            // Header: Title + RPM Overlay Toggle + CSV Export + Close button
+            HStack(spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: sensorIconName)
                         .foregroundColor(sensorColor)
@@ -94,6 +192,41 @@ struct TempHistoryChartView: View {
                 }
                 
                 Spacer()
+
+                if stats.hasRPMData {
+                    Button(action: { showRPMOverlay.toggle() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "fan.fill")
+                                .font(.system(size: 9))
+                            Text("RPM Overlay")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundColor(showRPMOverlay ? .cyan : .gray)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(showRPMOverlay ? Color.cyan.opacity(0.16) : Color.white.opacity(0.05))
+                        .cornerRadius(6)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+
+                if onExportCSV != nil && !points.isEmpty {
+                    Button(action: exportCSV) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 9))
+                            Text("CSV")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundColor(.white.opacity(0.8))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.06))
+                        .cornerRadius(6)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .help("Export temperature & RPM history as CSV")
+                }
                 
                 Button(action: onClose) {
                     Image(systemName: "xmark")
@@ -121,22 +254,30 @@ struct TempHistoryChartView: View {
                 .cornerRadius(8)
             } else {
                 // Statistics Row
-                HStack(spacing: 24) {
+                HStack(spacing: 20) {
                     StatItem(title: "current", value: String(format: "%.1f°C", points.last?.value ?? 0), color: sensorColor)
-                    StatItem(title: "average", value: String(format: "%.1f°C", statsAvg), color: .white.opacity(0.8))
-                    StatItem(title: "min / max", value: String(format: "%.1f°C / %.1f°C", statsMin, statsMax), color: .white.opacity(0.8))
+                    StatItem(title: "average", value: String(format: "%.1f°C", stats.avg), color: .white.opacity(0.8))
+                    StatItem(title: "min / max", value: String(format: "%.1f°C / %.1f°C", stats.min, stats.max), color: .white.opacity(0.8))
+                    if stats.hasRPMData {
+                        StatItem(title: "peak rpm", value: "\(stats.maxRPM)", color: .cyan)
+                    }
                     
                     Spacer()
                     
                     if let hovered = hoveredPoint {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 6) {
                             Circle().fill(sensorColor).frame(width: 6, height: 6)
-                            Text("\(timeFormatter.string(from: hovered.time)):")
+                            Text("\(Self.timeFormatter.string(from: hovered.time)):")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundColor(.gray)
                             Text(String(format: "%.1f°C", hovered.value))
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundColor(.white)
+                            if let rpm = hovered.fanRPM {
+                                Text("· \(rpm) RPM")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                            }
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -150,7 +291,8 @@ struct TempHistoryChartView: View {
                     ForEach(points) { point in
                         LineMark(
                             x: .value("Time", point.time),
-                            y: .value("Temperature", point.value)
+                            y: .value("Temperature", point.value),
+                            series: .value("Series", "Temp")
                         )
                         .foregroundStyle(sensorColor)
                         .interpolationMethod(.monotone)
@@ -166,6 +308,17 @@ struct TempHistoryChartView: View {
                                 endPoint: .bottom
                             )
                         )
+
+                        if showRPMOverlay, let scaledRPM = point.scaledRPM {
+                            LineMark(
+                                x: .value("Time", point.time),
+                                y: .value("Fan RPM", scaledRPM),
+                                series: .value("Series", "RPM")
+                            )
+                            .foregroundStyle(Color.cyan.opacity(0.75))
+                            .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 2]))
+                            .interpolationMethod(.monotone)
+                        }
                     }
                     
                     if let hovered = hoveredPoint {
@@ -182,7 +335,7 @@ struct TempHistoryChartView: View {
                     }
                 }
                 .chartXAxis {
-                    AxisMarks { value in
+                    AxisMarks { _ in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                             .foregroundStyle(Color.white.opacity(0.05))
                         AxisValueLabel()
@@ -204,18 +357,14 @@ struct TempHistoryChartView: View {
                     }
                 }
                 .chartOverlay { proxy in
-                    GeometryReader { geometry in
+                    GeometryReader { _ in
                         Rectangle()
                             .fill(Color.clear)
                             .contentShape(Rectangle())
                             .gesture(
                                 DragGesture(minimumDistance: 0)
                                     .onChanged { value in
-                                        if let date: Date = proxy.value(atX: value.location.x) {
-                                            if let closest = points.min(by: { abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date)) }) {
-                                                hoveredPoint = closest
-                                            }
-                                        }
+                                        updateHover(at: value.location.x, proxy: proxy)
                                     }
                                     .onEnded { _ in
                                         hoveredPoint = nil
@@ -224,18 +373,14 @@ struct TempHistoryChartView: View {
                             .onContinuousHover { phase in
                                 switch phase {
                                 case .active(let location):
-                                    if let date: Date = proxy.value(atX: location.x) {
-                                        if let closest = points.min(by: { abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date)) }) {
-                                            hoveredPoint = closest
-                                        }
-                                    }
+                                    updateHover(at: location.x, proxy: proxy)
                                 case .ended:
                                     hoveredPoint = nil
                                 }
                             }
                     }
                 }
-                .frame(height: 160)
+                .frame(height: 165)
             }
         }
         .padding(16)
@@ -245,6 +390,16 @@ struct TempHistoryChartView: View {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.white.opacity(0.05), lineWidth: 1)
         )
+        .onAppear {
+            recomputeStats()
+        }
+        .onChange(of: history) { _ in
+            recomputeStats()
+        }
+        .onChange(of: sensor) { _ in
+            hoveredPoint = nil
+            recomputeStats()
+        }
     }
 }
 
