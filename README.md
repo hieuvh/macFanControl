@@ -10,23 +10,28 @@ It features a dual-component design: a sandboxed SwiftUI GUI front-end that comm
 
 ## 🚀 Key Features
 
-*   **Real-Time Telemetry Grid**:
+*   **Real-Time Telemetry Grid & Analytics**:
     *   Monitor actual fan speeds with a custom rotating vector fan blade animation that responds to changes in RPM.
-    *   Dynamic sensor temperature monitoring for **CPU** (Orange), **GPU** (Indigo), and **Battery** (Green).
-    *   Interactive **Swift Charts** temperature log history popup displaying statistical trends (current, average, min, and max temperatures).
-*   **Auto-Trigger Rules Engine**:
-    *   Set custom automated threshold rules for CPU, GPU, or Battery (e.g. *if CPU ≥ 75°C, override all fans to 80%*).
-    *   Evaluates active rules in real-time, automatically prioritizing the highest safety speed.
-    *   Instantly yields control back to macOS automatic management once the hardware cools down.
+    *   Dynamic sensor temperature monitoring for **CPU** (Orange), **GPU** (Indigo), and **Battery** (Green), plus live **Power Source (AC/Battery/Low Power)** and **macOS Thermal Pressure** status indicators.
+    *   Interactive **Swift Charts** temperature history with an optional **Fan RPM overlay** and one-click **CSV export**.
+*   **Hardware Safety Guard & Quick Cool-Down**:
+    *   **Emergency Thermal Override**: Automatically boosts fans to 100% and sends a native macOS notification if CPU/GPU or Battery temperatures exceed safety limits (even during low-speed manual override).
+    *   **Auto-Reset on Quit / Sleep**: Synchronously returns fans to macOS automatic control before app exit or system sleep.
+    *   **Quick Cool-Down**: One-click turbo cooling for 3/5/10 minutes or until CPU cools below a target temperature (e.g. ≤50°C), then automatically restores control.
+*   **Smart Profiles, Rules Engine & App-Aware Automation**:
+    *   Built-in (**Silent**, **Balanced**, **Performance**, **Battery Care**) and custom user profiles with quick switching from both the dashboard and menu bar popover.
+    *   Supports **Threshold** and **Linear Curve** rules (with an interactive live mini-curve chart), **macOS Thermal Pressure** triggers, **Power-Aware conditions** (AC Only / Battery Only), and **Spike Filtering (Sustain Delay)** with per-rule hysteresis.
+    *   **Power Auto-Switch**: Automatically change profiles when plugging in AC power or switching to battery.
+    *   **App-Aware Profile Switching**: Event-driven switching to a dedicated profile while heavy apps (e.g. Xcode, Docker, Blender) are running, automatically restoring your prior profile when closed.
 *   **Manual Override Presets**:
     *   Precise slider adjustments for custom target RPMs.
     *   One-click presets: **Auto**, **20%**, **50%**, **80%**, and **Max** buttons.
     *   Optimized single-write execution block to prevent race conditions during mode adjustments.
 *   **Linked Fan Tuning**:
     *   Synchronize targets across all system fans simultaneously on dual-fan MacBook Pro models.
-*   **Status Menu Bar Popover Utility**:
-    *   Fully functional telemetry and control dashboard accessible from the system tray.
-    *   Trigger administrative setups, apply manual presets, toggle link configurations, or launch the settings panel directly.
+*   **Customizable Menu Bar & Shortcuts URL Automation**:
+    *   Choose between **Icon Only**, **Icon + CPU °C**, **Icon + RPM**, or **Icon + °C & RPM** in the status bar.
+    *   Control profiles, speeds, and cool-down via `macfancontrol://` URLs from Apple Shortcuts, Focus automations, Raycast, or Terminal.
 *   **Launch at Startup**:
     *   Built-in configuration toggle utilizing macOS native `SMAppService` API for login registrations.
 *   **Ultra Performance, Memory & Battery Saving**:
@@ -47,7 +52,7 @@ It features a dual-component design: a sandboxed SwiftUI GUI front-end that comm
 
 The codebase is organized into clean, single-responsibility files conforming to MVVM patterns:
 
--   📂 **`Core/`**: Core drivers (`SMC.swift`) managing raw AppleSMC register reads/writes and Apple Silicon unlocking sequences.
+-   📂 **`Core/`**: Core drivers (`SMC.swift`) managing raw AppleSMC register reads/writes and Apple Silicon unlocking sequences, plus `SystemContextMonitor.swift` for event-driven power source, thermal pressure, running app, and notification monitoring.
 -   📂 **`Models/`**: Shared structs (`FanJSON.swift`) describing deserialized telemetry packages and auto-rules.
 -   📂 **`ViewModels/`**: Orchestration logic (`FanViewModel.swift`) querying sensors, checking authorization, persisting rules, and evaluating automatic triggers.
 -   📂 **`Views/`**: Reusable SwiftUI layout views.
