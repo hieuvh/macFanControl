@@ -2,7 +2,11 @@
 
 A sleek, native SwiftUI macOS application designed for real-time monitoring and manual/automated control of MacBook fan speeds. Compatible exclusively with Apple Silicon (M1/M2/M3/M4/M5+) architectures (Intel processors are not supported).
 
-![Main dashboard](screenshot.png)
+![Main Dashboard & Menu Bar Popover](screenshots/screenshot_1.png)
+
+| Profiles & Rules Engine | Settings & Hardware Safety Guard |
+| :---: | :---: |
+| ![Profiles & Rules Engine](screenshots/screenshot_2.png) | ![Settings & Hardware Safety Guard](screenshots/screenshot_3.png) |
 
 It features a dual-component design: a native SwiftUI GUI front-end (unprivileged for read-only telemetry) that invokes a privileged command-line helper (`smc-helper`) to safely write System Management Controller (SMC) fan registers.
 
