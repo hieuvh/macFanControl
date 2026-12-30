@@ -47,7 +47,7 @@ struct ContentView: View {
                 
                 switch viewModel.selectedTab {
                 case .overview:
-                    OverviewTabView(viewModel: viewModel)
+                    OverviewTabView(viewModel: viewModel, telemetry: viewModel.telemetry)
                 case .rules:
                     ScrollView {
                         RulesEngineView(viewModel: viewModel)
@@ -63,7 +63,6 @@ struct ContentView: View {
         .background(Color(red: 0.04, green: 0.04, blue: 0.05))
         .background(WindowAccessor { window in
             window.identifier = NSUserInterfaceItemIdentifier("main-window")
-            window.delegate = MainWindowDelegate.shared
         })
     }
 }
@@ -110,8 +109,4 @@ struct WindowAccessor: NSViewRepresentable {
         return view
     }
     func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-class MainWindowDelegate: NSObject, NSWindowDelegate {
-    static let shared = MainWindowDelegate()
 }

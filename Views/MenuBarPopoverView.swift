@@ -2,17 +2,19 @@ import SwiftUI
 
 struct MenuBarPopoverView: View {
     @ObservedObject var viewModel: FanViewModel
+    @ObservedObject var telemetry: TelemetryState
     @Environment(\.openWindow) private var openWindow
+    @State private var isPopoverVisible = false
     
     var body: some View {
         VStack(spacing: 12) {
             // Emergency Alert Banner
-            if viewModel.isEmergencyOverrideActive {
+            if telemetry.isEmergencyOverrideActive {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
                         .foregroundColor(.red)
-                    Text(viewModel.emergencyReason ?? "Emergency cooling active (100%)")
+                    Text(telemetry.emergencyReason ?? "Emergency cooling active (100%)")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(.white)
                         .lineLimit(2)
@@ -27,20 +29,23 @@ struct MenuBarPopoverView: View {
 
             // Top Section: Telemetry
             HStack(spacing: 10) {
-                TelemetryCard(temp: viewModel.cpuTemp, label: "CPU")
-                TelemetryCard(temp: viewModel.gpuTemp, label: "GPU")
-                TelemetryCard(temp: viewModel.batteryTemp, label: "Battery")
+                TelemetryCard(displayTemp: telemetry.snapshot.cpuTemp.map { Int($0.rounded()) }, label: "CPU")
+                    .equatable()
+                TelemetryCard(displayTemp: telemetry.snapshot.gpuTemp.map { Int($0.rounded()) }, label: "GPU")
+                    .equatable()
+                TelemetryCard(displayTemp: telemetry.snapshot.batteryTemp.map { Int($0.rounded()) }, label: "Battery")
+                    .equatable()
             }
             .padding(.horizontal)
-            .padding(.top, viewModel.isEmergencyOverrideActive ? 0 : 14)
+            .padding(.top, telemetry.isEmergencyOverrideActive ? 0 : 14)
 
             // Context Strip: Power + Thermal Pressure + Active Status
             HStack(spacing: 6) {
                 HStack(spacing: 4) {
-                    Image(systemName: viewModel.powerSource.iconName)
+                    Image(systemName: telemetry.powerSource.iconName)
                         .font(.system(size: 9))
-                        .foregroundColor(viewModel.powerSource == .ac ? .green : .yellow)
-                    Text(viewModel.powerSource == .ac ? "AC" : (viewModel.powerSource == .battery ? "Battery" : "Power"))
+                        .foregroundColor(telemetry.powerSource == .ac ? .green : .yellow)
+                    Text(telemetry.powerSource == .ac ? "AC" : (telemetry.powerSource == .battery ? "Battery" : "Power"))
                         .font(.system(size: 9, weight: .medium))
                         .foregroundColor(.secondary)
                 }
@@ -49,14 +54,14 @@ struct MenuBarPopoverView: View {
                 .background(Color.white.opacity(0.05))
                 .cornerRadius(5)
 
-                if viewModel.thermalLevel >= .fair {
+                if telemetry.thermalLevel >= .fair {
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(viewModel.thermalLevel >= .critical ? Color.red : (viewModel.thermalLevel == .serious ? Color.orange : Color.yellow))
+                            .fill(telemetry.thermalLevel >= .critical ? Color.red : (telemetry.thermalLevel == .serious ? Color.orange : Color.yellow))
                             .frame(width: 5, height: 5)
-                        Text(viewModel.thermalLevel.shortLabel)
+                        Text(telemetry.thermalLevel.shortLabel)
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundColor(viewModel.thermalLevel >= .serious ? .orange : .yellow)
+                            .foregroundColor(telemetry.thermalLevel >= .serious ? .orange : .yellow)
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
@@ -68,7 +73,7 @@ struct MenuBarPopoverView: View {
 
                 Text(viewModel.activeStatusBadge)
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(viewModel.coolDown.isActive ? .cyan : .teal)
+                    .foregroundColor(telemetry.coolDown.isActive ? .cyan : .teal)
                     .lineLimit(1)
             }
             .padding(.horizontal)
@@ -97,12 +102,12 @@ struct MenuBarPopoverView: View {
                     }
 
                     // Quick Cool-Down Bar
-                    if viewModel.coolDown.isActive {
+                    if telemetry.coolDown.isActive {
                         HStack {
                             Image(systemName: "snowflake")
                                 .font(.system(size: 11))
                                 .foregroundColor(.cyan)
-                            Text(viewModel.coolDown.statusText)
+                            Text(telemetry.coolDown.statusText)
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundColor(.cyan)
                             Spacer()
@@ -142,8 +147,12 @@ struct MenuBarPopoverView: View {
                 .padding(.horizontal)
 
                 VStack(spacing: 10) {
-                    ForEach(viewModel.fans) { fan in
-                        MenuBarFanRow(fan: fan, viewModel: viewModel)
+                    ForEach(telemetry.snapshot.fans) { fan in
+                        MenuBarFanRow(
+                            fan: fan,
+                            viewModel: viewModel,
+                            isActive: isPopoverVisible
+                        )
                     }
                 }
                 .padding(.horizontal)
@@ -219,9 +228,11 @@ struct MenuBarPopoverView: View {
         }
         .frame(width: 320)
         .onAppear {
+            isPopoverVisible = true
             viewModel.isMenuBarPopoverVisible = true
         }
         .onDisappear {
+            isPopoverVisible = false
             viewModel.isMenuBarPopoverVisible = false
         }
     }
@@ -257,7 +268,7 @@ struct MenuBarPopoverView: View {
     }
     
     private func openMainWindow() {
-        viewModel.isAppWindowVisible = true
+        viewModel.setMainWindowOpen(true, visible: true)
         openWindow(id: "main-window")
         
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
@@ -269,14 +280,14 @@ struct MenuBarPopoverView: View {
     }
 }
 
-struct TelemetryCard: View {
-    var temp: Double?
-    var label: String
+struct TelemetryCard: View, Equatable {
+    let displayTemp: Int?
+    let label: String
     
     var body: some View {
         VStack {
-            if let t = temp {
-                Text(String(format: "%.0f°C", t))
+            if let t = displayTemp {
+                Text(verbatim: "\(t)°C")
                     .font(.system(size: 18, weight: .medium))
             } else {
                 Text(verbatim: "--")
@@ -294,90 +305,46 @@ struct TelemetryCard: View {
 }
 
 struct MenuBarFanRow: View {
-    var fan: FanJSON
-    @ObservedObject var viewModel: FanViewModel
-    
-    @State private var sliderVal: Double = 0.0
-    @State private var animatableSpeed: Double = 0.0
+    let fan: FanJSON
+    let viewModel: FanViewModel
+    let isActive: Bool
     
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 SpinningFanView(
-                    currentSpeed: animatableSpeed,
+                    currentSpeed: Double(fan.currentSpeed),
                     maxSpeed: Double(fan.maxSpeed),
                     size: 24,
-                    isActive: viewModel.isMenuBarPopoverVisible,
-                    minimumInterval: 1.0 / 30.0
+                    isActive: isActive,
+                    minimumInterval: 1.0 / 24.0
                 )
+                .equatable()
                 Text(fan.name).fontWeight(.medium)
                 Spacer()
                 HStack(spacing: 2) {
-                    Text(verbatim: "\(Int(animatableSpeed))")
-                        .contentTransition(.numericText())
+                    Text(verbatim: "\(fan.currentSpeed)")
                     Text("RPM")
                 }
-                .font(.caption)
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(.secondary)
             }
             
-            HStack(spacing: 6) {
-                presetButton(title: "Auto", isAuto: true)
-                presetButton(title: "20%", val: getSpeedForPercentage(0.20))
-                presetButton(title: "50%", val: getSpeedForPercentage(0.50))
-                presetButton(title: "80%", val: getSpeedForPercentage(0.80))
-                presetButton(title: "Max", val: Double(fan.maxSpeed))
-            }
+            FanPresetBar(
+                fan: fan,
+                activeTargetSpeed: Double(fan.targetSpeed),
+                compact: true,
+                onAuto: {
+                    viewModel.changeFanMode(fanId: fan.id, mode: .automatic)
+                },
+                onSelectSpeed: { val in
+                    viewModel.changeFanSpeed(fanId: fan.id, speed: Int(val))
+                }
+            )
             .padding(.top, 4)
         }
         .padding(12)
         .background(Color.white.opacity(0.05))
         .cornerRadius(8)
-        .onAppear {
-            sliderVal = Double(fan.targetSpeed)
-            animatableSpeed = Double(fan.currentSpeed)
-        }
-        .onChange(of: fan.targetSpeed) { newTarget in
-            sliderVal = Double(newTarget)
-        }
-        .onChange(of: fan.currentSpeed) { newSpeed in
-            let target = Double(newSpeed)
-            if newSpeed == 0 || abs(target - animatableSpeed) < 25 {
-                animatableSpeed = target
-            } else {
-                withAnimation(.linear(duration: 1.5)) {
-                    animatableSpeed = target
-                }
-            }
-        }
-    }
-    
-    func getSpeedForPercentage(_ pct: Double) -> Double {
-        let range = Double(fan.maxSpeed - fan.minSpeed)
-        return Double(fan.minSpeed) + range * pct
-    }
-    
-    func presetButton(title: String, isAuto: Bool = false, val: Double = 0) -> some View {
-        let isActive = isAuto ? fan.mode.isAutomatic : (fan.mode == .forced && abs(sliderVal - val) <= 2.0)
-        
-        return Button(action: {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                if isAuto {
-                    viewModel.changeFanMode(fanId: fan.id, mode: .automatic)
-                } else {
-                    sliderVal = val
-                    viewModel.changeFanSpeed(fanId: fan.id, speed: Int(val))
-                }
-            }
-        }) {
-            Text(title)
-                .font(.system(size: 9, weight: .medium))
-                .foregroundColor(isActive ? .teal : .white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
-                .background(isActive ? Color.teal.opacity(0.15) : Color.white.opacity(0.1))
-                .cornerRadius(4)
-        }
-        .buttonStyle(PlainButtonStyle())
     }
 }

@@ -4,7 +4,7 @@ A sleek, native SwiftUI macOS application designed for real-time monitoring and 
 
 ![Main dashboard](screenshot.png)
 
-It features a dual-component design: a sandboxed SwiftUI GUI front-end that communicates with a privileged command-line helper (`smc-helper`) to securely read and write System Management Controller (SMC) registers.
+It features a dual-component design: a native SwiftUI GUI front-end (unprivileged for read-only telemetry) that invokes a privileged command-line helper (`smc-helper`) to safely write System Management Controller (SMC) fan registers.
 
 ---
 
@@ -36,15 +36,15 @@ It features a dual-component design: a sandboxed SwiftUI GUI front-end that comm
     *   Built-in configuration toggle utilizing macOS native `SMAppService` API for login registrations.
 *   **Ultra Performance, Memory & Battery Saving**:
     *   **Lazy Main Window**: Prevents initial `ContentView` instantiation at startup. Automatically deallocates the entire SwiftUI view tree, charts, and layout hierarchies when the main window is closed.
-    *   **Two-Tier Data Model**: Maintains a compact in-memory ring buffer (5–10 values) for the menu bar telemetry while only allocating the full 60+ record history chart in memory when the window is visible.
+    *   **File-Backed History Store (`TempHistoryStore`)**: Buffers 12-hour temperature and RPM history in memory and flushes batches to `~/Library/Application Support/macFanControl/temp_history.json` every 5 minutes in the background, releasing the chart array from RAM whenever the main window closes.
+    *   **Scoped Observables**: Isolates fast-changing telemetry into `TelemetryState`, `MenuBarIconState`, and `MainWindowState` so 1.5s polling and 1s countdown ticks never trigger SwiftUI redraws on `FanControlApp`, `ContentView`, `SettingsTabView`, or `RulesEngineView` sliders.
     *   **Autoreleasepool Tick Boxing**: Wraps the background SMC reading ticks inside `autoreleasepool {}` to instantly release temporary allocation buffers without waiting for the system run loop.
-    *   **Single Atomic `@Published` Snapshot**: Consolidated multi-property updates into a single `@Published var snapshot: FanSnapshot` to trigger exactly one SwiftUI diff pass instead of N separate updates per tick.
-    *   **OS-level Agent (Dock Isolation)**: Set `LSUIElement` to `true` at the Info.plist level combined with `applicationShouldTerminateAfterLastWindowClosed` returning `false` to start purely in the menu bar without launching any initial blank window.
-    *   **Dynamic Polling Loop**: Automatic interval adjustments (1.5s active interactive, 5.0s background active rules checking).
-    *   **Draw Caching**: Pre-renders menu bar status icons to prevent expensive main-thread drawing allocations.
-    *   **Timeline Animation Pausing**: Stops fan timelines completely when container windows or popovers are collapsed.
-    *   **O(N) Traversal**: Computes statistical summaries in a single pass to eliminate chart hover latency.
-    *   **SMC Caching**: Detects and caches active SMC sensor keys once on startup.
+    *   **Single Atomic Snapshot**: Consolidated multi-property telemetry updates into `FanSnapshot` (ignoring timestamp diffs) to trigger minimal SwiftUI diff passes per tick.
+    *   **OS-level Agent (Dock Isolation)**: Set `LSUIElement` to `true` at the Info.plist level with a single-instance `Window` scene and `applicationShouldTerminateAfterLastWindowClosed` returning `false` to start purely in the menu bar.
+    *   **Dynamic Polling Loop**: Automatic interval adjustments (1.5s active UI, 2.0s active cool-down target/emergency, 5.0s active rules/safety/text menu bar, 10.0s idle background with coalescing leeway).
+    *   **Draw Caching & 30 FPS Throttling**: Pre-renders menu bar status icons, caps rotating fan `TimelineView` animations to 30 FPS without per-frame shadow blur passes, and pauses timelines completely when windows or popovers are collapsed.
+    *   **O(N) Traversal & Binary Search Hover**: Computes statistical summaries in a single pass and uses O(log N) lookup on chart hover.
+    *   **SMC Caching**: Detects and caches active SMC sensor keys and key metadata once on startup.
 
 ---
 
@@ -52,22 +52,33 @@ It features a dual-component design: a sandboxed SwiftUI GUI front-end that comm
 
 The codebase is organized into clean, single-responsibility files conforming to MVVM patterns:
 
--   📂 **`Core/`**: Core drivers (`SMC.swift`) managing raw AppleSMC register reads/writes and Apple Silicon unlocking sequences, plus `SystemContextMonitor.swift` for event-driven power source, thermal pressure, running app, and notification monitoring.
--   📂 **`Models/`**: Shared structs (`FanJSON.swift`) describing deserialized telemetry packages and auto-rules.
--   📂 **`ViewModels/`**: Orchestration logic (`FanViewModel.swift`) querying sensors, checking authorization, persisting rules, and evaluating automatic triggers.
+-   📂 **`Core/`**:
+    *   `SMC.swift`: Low-level AppleSMC register reader/writer, key metadata cache, Apple Silicon unlock sequence, and hardware `minSpeed...maxSpeed` clamping.
+    *   `SMCSensorCache.swift`: One-time fan spec and temperature sensor key discovery.
+    *   `HelperCommandExecutor.swift`: Serialized coalescing runner for `smc-helper` with bounded synchronous timeout on quit/sleep.
+    *   `TempHistoryStore.swift`: Background batched, 12-hour JSON history store under `Application Support/macFanControl`.
+    *   `SystemContextMonitor.swift`: Event-driven power source, thermal pressure, running app, and throttled notification monitoring.
+-   📂 **`Models/`**:
+    *   `FanModels.swift`: Telemetry (`FanJSON`, `FanSnapshot`), power/thermal enums, menu bar display mode, and cool-down state.
+    *   `RuleModels.swift`: `TriggerRule`, `FanProfile`, and `AppRule`.
+    *   `TempRecord.swift`: Time-series temperature and RPM history record.
+-   📂 **`ViewModels/`**:
+    *   `ScopedUIState.swift`: `MenuBarIconState`, `MainWindowState`, and `TelemetryState`.
+    *   `FanViewModel.swift`: Rules evaluation, profile/app-aware switching, safety guard, URL automation, and persistence orchestration.
 -   📂 **`Views/`**: Reusable SwiftUI layout views.
-    *   `AuthorizationRequiredCard.swift`: Reusable privilege authorization card.
+    *   `AuthorizationRequiredCard.swift`: Reusable privilege authorization card with error display.
     *   `CompactSensorCard.swift`: Glassmorphic sensor temperature display cards.
     *   `ContentView.swift`: Main window structure and tab navigation sidebar.
-    *   `HeroFanDial.swift`: Interactive fan dial and quick preset controls.
+    *   `FanPresetBar.swift`: Shared Auto/20%/50%/80%/Max preset button strip.
+    *   `HeroFanDial.swift`: Interactive fan dial showing live RPM, mode badge, slider, and presets.
     *   `MenuBarPopoverView.swift`: Status bar dropdown layout and controls.
-    *   `OverviewTabView.swift`: Dashboard grids.
-    *   `RulesEngineView.swift`: Advanced autotarget rules setup board.
-    *   `SettingsTabView.swift`: Startup and link fans toggles.
-    *   `SpinningFanView.swift`: Timeline animatable vector fan blade widget.
-    *   `TempHistoryChartView.swift`: Single-pass O(N) temperature log graph.
--   📂 **`App/`**: Application Entry Scene (`FanControlApp.swift`) coordinating background agent lifecycle and system Menu Bar Extra tray access.
--   📂 **`Helper/`**: Privilege operations wrapper (`main.swift`) serving as a setuid execution client.
+    *   `OverviewTabView.swift`: Dashboard grids and context/cool-down bar.
+    *   `RulesEngineView.swift`: Profiles, curve editor with scoped live dot subview, and app-aware rules.
+    *   `SettingsTabView.swift`: Startup, safety limits, power auto-switch, menu bar style, and URL snippets.
+    *   `SpinningFanView.swift`: 30 FPS timeline-animatable vector fan blade widget.
+    *   `TempHistoryChartView.swift`: Single-pass O(N) temperature/RPM history chart with CSV export.
+-   📂 **`App/`**: Application Entry Scene (`FanControlApp.swift`) coordinating menu-bar-only lifecycle, single-instance main `Window`, and URL scheme routing.
+-   📂 **`Helper/`**: Privilege operations wrapper (`main.swift`) serving as a setuid execution client (`set`, `set-batch`, `reset`).
 
 ---
 
@@ -83,9 +94,9 @@ chmod +x build.sh
 ./build.sh
 ```
 
-This compiles `smc-helper` and `macFanControl`, drafts the app metadata (`Info.plist`), and processes visual assets to output a standard application bundle: **`macFanControl.app`** and a compressed **`macFanControl.zip`** ready for distribution.
+This compiles `smc-helper` and `macFanControl`, generates `Info.plist` and `AppIcon.icns`, auto-detects an available codesigning identity (or falls back to ad-hoc signing), verifies the bundle with `codesign --verify --deep --strict`, and packages **`macFanControl.app`** into **`macFanControl.zip`** using `ditto`.
 
-By default, the build script pins the app and helper binaries to macOS 13.0 and compiles for Apple Silicon (arm64) architectures. You can override those defaults:
+You can override the signing identity via `SIGNING_IDENTITY="..."`. By default, the build script pins the app and helper binaries to macOS 13.0 and compiles for Apple Silicon (`arm64`) architectures:
 
 ```bash
 MACOS_DEPLOYMENT_TARGET=14.0 ARCHS="arm64" ./build.sh

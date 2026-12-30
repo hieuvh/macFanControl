@@ -1,419 +1,30 @@
 import SwiftUI
 import AppKit
 import ServiceManagement
-
-// MARK: - Scoped UI Observables (Avoid Full App Scene Re-evaluations)
-@MainActor
-final class MenuBarIconState: ObservableObject {
-    /// -1 = no fans detected, 0 = 0 RPM, 1 = >0 RPM, 2 = >=3500 RPM, 3 = >=5500 RPM
-    @Published var level: Int = -1
-    @Published var displayMode: MenuBarDisplayMode = .iconOnly
-    @Published var tempText: String? = nil
-    @Published var rpmText: String? = nil
-    @Published var isEmergency: Bool = false
-    @Published var isCoolDown: Bool = false
-}
-
-@MainActor
-final class MainWindowState: ObservableObject {
-    @Published var isVisible: Bool = false
-}
-
-// MARK: - Cached SMC Hardware Sensor Discovery
-private final class SMCSensorCache {
-    struct FanSpec {
-        let id: Int
-        let name: String
-        let minSpeed: Int
-        let maxSpeed: Int
-    }
-
-    enum TempReadScope {
-        case none
-        case cpuOnly
-        case all
-    }
-
-    private static let cpuKeys = [
-        "Tp09", "Tp0T", "Tp01", "Tp05", "Tp0D", "Tp0C", "Tp0g", "Tp0h", "Te0S",
-        "TC0P", "TC0D", "TC0F", "TC1C", "TCAD", "TCBD"
-    ]
-    private static let gpuKeys = [
-        "Tg05", "Tg0j", "Tg0g", "Tg01", "Tg0c",
-        "TG0D", "TG0H", "TG0P"
-    ]
-    private static let batteryKeys = [
-        "TB0T", "TB1T", "TB2T", "Tw0P", "Ts0P", "Th0H"
-    ]
-
-    private var fanSpecs: [FanSpec]?
-    private var cpuKey: String?
-    private var gpuKey: String?
-    private var batteryKey: String?
-    private var hasProbedCpu = false
-    private var hasProbedGpu = false
-    private var hasProbedBattery = false
-
-    func readSnapshot(includeFanDetails: Bool, tempScope: TempReadScope, previous: FanSnapshot) -> FanSnapshot? {
-        let smc = SMC.shared
-        let specs = resolveFanSpecs(smc: smc)
-        guard !specs.isEmpty else { return nil }
-
-        var fansList: [FanJSON] = []
-        fansList.reserveCapacity(specs.count)
-
-        for spec in specs {
-            let current = Int(smc.getValue("F\(spec.id)Ac") ?? 0)
-            let prevFan: FanJSON?
-            if spec.id < previous.fans.count && previous.fans[spec.id].id == spec.id {
-                prevFan = previous.fans[spec.id]
-            } else {
-                prevFan = previous.fans.first(where: { $0.id == spec.id })
-            }
-
-            let target: Int
-            let mode: FanMode
-            if includeFanDetails || prevFan == nil {
-                target = Int(smc.getValue("F\(spec.id)Tg") ?? 0)
-                let modeKey = smc.fanModeKey(spec.id)
-                let modeVal = Int(smc.getValue(modeKey) ?? 0)
-                mode = FanMode(rawValue: modeVal) ?? .automatic
-            } else {
-                target = prevFan!.targetSpeed
-                mode = prevFan!.mode
-            }
-
-            fansList.append(FanJSON(
-                id: spec.id,
-                name: spec.name,
-                currentSpeed: current,
-                minSpeed: spec.minSpeed,
-                maxSpeed: spec.maxSpeed,
-                targetSpeed: target,
-                mode: mode
-            ))
-        }
-
-        let currentCpu: Double?
-        let currentGpu: Double?
-        let currentBatt: Double?
-        switch tempScope {
-        case .all:
-            currentCpu = readCachedTemp(smc: smc, cachedKey: &cpuKey, hasProbed: &hasProbedCpu, fallbackKeys: Self.cpuKeys)
-            currentGpu = readCachedTemp(smc: smc, cachedKey: &gpuKey, hasProbed: &hasProbedGpu, fallbackKeys: Self.gpuKeys)
-            currentBatt = readCachedTemp(smc: smc, cachedKey: &batteryKey, hasProbed: &hasProbedBattery, fallbackKeys: Self.batteryKeys)
-        case .cpuOnly:
-            currentCpu = readCachedTemp(smc: smc, cachedKey: &cpuKey, hasProbed: &hasProbedCpu, fallbackKeys: Self.cpuKeys)
-            currentGpu = previous.gpuTemp
-            currentBatt = previous.batteryTemp
-        case .none:
-            currentCpu = previous.cpuTemp
-            currentGpu = previous.gpuTemp
-            currentBatt = previous.batteryTemp
-        }
-
-        return FanSnapshot(
-            fans: fansList,
-            cpuTemp: currentCpu,
-            gpuTemp: currentGpu,
-            batteryTemp: currentBatt,
-            timestamp: Date()
-        )
-    }
-
-    private func resolveFanSpecs(smc: SMC) -> [FanSpec] {
-        if let existing = fanSpecs {
-            return existing
-        }
-        guard let fanCountVal = smc.getValue("FNum") else { return [] }
-        let fanCount = Int(fanCountVal)
-        guard fanCount > 0 else { return [] }
-
-        var specs: [FanSpec] = []
-        specs.reserveCapacity(fanCount)
-        for i in 0..<fanCount {
-            let name: String
-            if fanCount == 2 {
-                name = i == 0 ? "Left" : "Right"
-            } else if fanCount == 1 {
-                name = "Fan"
-            } else {
-                name = "Fan \(i + 1)"
-            }
-            let minS = Int(smc.getValue("F\(i)Mn") ?? 0)
-            let maxS = Int(smc.getValue("F\(i)Mx") ?? 0)
-            specs.append(FanSpec(id: i, name: name, minSpeed: minS, maxSpeed: maxS))
-        }
-
-        // Only cache specs once valid max speeds are returned
-        if specs.allSatisfy({ $0.maxSpeed > 0 }) {
-            fanSpecs = specs
-        }
-        return specs
-    }
-
-    private func readCachedTemp(smc: SMC, cachedKey: inout String?, hasProbed: inout Bool, fallbackKeys: [String]) -> Double? {
-        if let key = cachedKey {
-            if let val = smc.getValue(key), val > 0 && val < 150 {
-                return val
-            }
-            // Cached key stopped returning a valid value; re-probe once
-            cachedKey = nil
-            hasProbed = false
-        }
-
-        guard !hasProbed else { return nil }
-        hasProbed = true
-
-        for key in fallbackKeys {
-            if let val = smc.getValue(key), val > 0 && val < 150 {
-                cachedKey = key
-                return val
-            }
-        }
-        return nil
-    }
-}
-
-// MARK: - Serialized Coalescing Helper Executor
-private final class HelperCommandExecutor {
-    enum Command {
-        case setBatch([(fanId: Int, mode: FanMode, speed: Int?)])
-        case reset
-    }
-
-    private let queue = DispatchQueue(label: "com.utility.macfancontrol.helper", qos: .userInitiated)
-    private let stateLock = NSLock()
-    private var isRunning = false
-    private var pendingCommand: (path: String, command: Command)?
-
-    func enqueue(path: String, command: Command) {
-        stateLock.lock()
-        pendingCommand = (path, command)
-        let shouldStart = !isRunning
-        if shouldStart {
-            isRunning = true
-        }
-        stateLock.unlock()
-
-        if shouldStart {
-            queue.async { [weak self] in
-                self?.drainLoop()
-            }
-        }
-    }
-
-    /// Executes immediately and synchronously (used for safe reset on app quit / system sleep).
-    func runSync(path: String, command: Command) {
-        stateLock.lock()
-        pendingCommand = nil
-        stateLock.unlock()
-        queue.sync {
-            runProcess(path: path, command: command)
-        }
-    }
-
-    private func drainLoop() {
-        while true {
-            stateLock.lock()
-            guard let next = pendingCommand else {
-                isRunning = false
-                stateLock.unlock()
-                return
-            }
-            pendingCommand = nil
-            stateLock.unlock()
-
-            runProcess(path: next.path, command: next.command)
-        }
-    }
-
-    private func runProcess(path: String, command: Command) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: path)
-
-        switch command {
-        case .reset:
-            task.arguments = ["reset"]
-        case .setBatch(let updates):
-            if updates.count == 1, let single = updates.first {
-                var args = ["set", "\(single.fanId)", "\(single.mode.rawValue)"]
-                if single.mode == .forced, let spd = single.speed {
-                    args.append("\(spd)")
-                }
-                task.arguments = args
-            } else {
-                var args = ["set-batch"]
-                for u in updates {
-                    if u.mode == .forced, let spd = u.speed {
-                        args.append("\(u.fanId):\(u.mode.rawValue):\(spd)")
-                    } else {
-                        args.append("\(u.fanId):\(u.mode.rawValue)")
-                    }
-                }
-                task.arguments = args
-            }
-        }
-
-        do {
-            try task.run()
-            task.waitUntilExit()
-        } catch {
-            print("smc-helper execution failed: \(error)")
-        }
-    }
-}
-
-// MARK: - Background Batched File-Backed Temperature History Store
-private final class TempHistoryStore {
-    private let ioQueue = DispatchQueue(label: "com.utility.macfancontrol.history", qos: .background)
-    private let legacyDefaultsKey = "tempHistory"
-    private let maxAge: TimeInterval = 12 * 3600
-    private let flushInterval: TimeInterval = 5 * 60 // Flush to SSD every 5 minutes in background
-
-    private var cachedRecords: [TempRecord]?
-    private var pendingRecords: [TempRecord] = []
-    private var lastFlushTime: Date = Date()
-
-    private lazy var fileURL: URL? = {
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        let dir = appSupport.appendingPathComponent("macFanControl", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("temp_history.json")
-    }()
-
-    func loadAll(completion: @escaping ([TempRecord]) -> Void) {
-        ioQueue.async { [weak self] in
-            guard let self = self else { return }
-            let records = self.loadAndMergeOnQueue(keepCache: true)
-            DispatchQueue.main.async {
-                completion(records)
-            }
-        }
-    }
-
-    func append(_ record: TempRecord, isWindowVisible: Bool, completion: (([TempRecord]) -> Void)? = nil) {
-        ioQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.pendingRecords.append(record)
-            let shouldFlushToDisk = record.timestamp.timeIntervalSince(self.lastFlushTime) >= self.flushInterval
-                || self.pendingRecords.count >= 10
-
-            if isWindowVisible {
-                let records = self.loadAndMergeOnQueue(keepCache: true)
-                if shouldFlushToDisk {
-                    self.persistOnQueue(records)
-                    self.lastFlushTime = record.timestamp
-                }
-                if let completion = completion {
-                    DispatchQueue.main.async {
-                        completion(records)
-                    }
-                }
-            } else if shouldFlushToDisk {
-                // Flush pending batch to SSD and immediately drop full cache to keep background RAM minimal
-                let records = self.loadAndMergeOnQueue(keepCache: false)
-                self.persistOnQueue(records)
-                self.lastFlushTime = record.timestamp
-            }
-        }
-    }
-
-    func flushAsync() {
-        ioQueue.async { [weak self] in
-            guard let self = self, !self.pendingRecords.isEmpty else { return }
-            let keepCache = (self.cachedRecords != nil)
-            let records = self.loadAndMergeOnQueue(keepCache: keepCache)
-            self.persistOnQueue(records)
-            self.lastFlushTime = Date()
-        }
-    }
-
-    func flushSync() {
-        ioQueue.sync {
-            guard !pendingRecords.isEmpty else { return }
-            let records = loadAndMergeOnQueue(keepCache: false)
-            persistOnQueue(records)
-            lastFlushTime = Date()
-        }
-    }
-
-    func releaseMemoryCache() {
-        ioQueue.async { [weak self] in
-            guard let self = self else { return }
-            if !self.pendingRecords.isEmpty {
-                let records = self.loadAndMergeOnQueue(keepCache: false)
-                self.persistOnQueue(records)
-                self.lastFlushTime = Date()
-            } else {
-                self.cachedRecords = nil
-            }
-        }
-    }
-
-    private func loadAndMergeOnQueue(keepCache: Bool) -> [TempRecord] {
-        var loaded: [TempRecord]
-        if let cached = cachedRecords {
-            loaded = cached
-        } else if let url = fileURL,
-                  let data = try? Data(contentsOf: url),
-                  let decoded = try? JSONDecoder().decode([TempRecord].self, from: data) {
-            loaded = decoded
-        } else if let legacyData = UserDefaults.standard.data(forKey: legacyDefaultsKey),
-                  let decoded = try? JSONDecoder().decode([TempRecord].self, from: legacyData) {
-            loaded = decoded
-            persistOnQueue(loaded)
-            UserDefaults.standard.removeObject(forKey: legacyDefaultsKey)
-        } else {
-            loaded = []
-        }
-
-        if !pendingRecords.isEmpty {
-            loaded.append(contentsOf: pendingRecords)
-            pendingRecords.removeAll(keepingCapacity: true)
-        }
-
-        let cutoff = Date().addingTimeInterval(-maxAge)
-        loaded.removeAll { $0.timestamp < cutoff }
-
-        cachedRecords = keepCache ? loaded : nil
-        return loaded
-    }
-
-    private func persistOnQueue(_ records: [TempRecord]) {
-        guard let url = fileURL,
-              let data = try? JSONEncoder().encode(records) else { return }
-        try? data.write(to: url, options: .atomic)
-    }
-}
+import os
 
 // MARK: - View Model
 @MainActor
 class FanViewModel: ObservableObject {
-    @Published var snapshot: FanSnapshot = FanSnapshot(fans: [], cpuTemp: nil, gpuTemp: nil, batteryTemp: nil, timestamp: Date())
-    @Published var tempHistory: [TempRecord] = []
-
+    /// Isolated fast-changing telemetry and transient thermal/power context.
+    let telemetry = TelemetryState()
     /// Scoped observables prevent background/popover ticks from invalidating `FanControlApp.body`
     let menuIconState = MenuBarIconState()
     let mainWindowState = MainWindowState()
 
-    /// Always holds the latest telemetry (including background ticks when `@Published snapshot` is not emitted)
+    var snapshot: FanSnapshot {
+        get { telemetry.snapshot }
+        set { telemetry.snapshot = newValue }
+    }
+    var tempHistory: [TempRecord] {
+        get { telemetry.tempHistory }
+        set { telemetry.tempHistory = newValue }
+    }
+
+    /// Always holds the latest telemetry (including background ticks when `telemetry.snapshot` is not emitted)
     private var latestSnapshot: FanSnapshot = FanSnapshot(fans: [], cpuTemp: nil, gpuTemp: nil, batteryTemp: nil, timestamp: Date())
 
-    private static let csvDateFormatter = ISO8601DateFormatter()
-    
-    public var fans: [FanJSON] {
-        get { snapshot.fans }
-        set {
-            latestSnapshot.fans = newValue
-            if isAnyUIVisible {
-                snapshot.fans = newValue
-            }
-            updateMenuIconState(from: latestSnapshot)
-        }
-    }
+    public var fans: [FanJSON] { snapshot.fans }
     public var cpuTemp: Double? { snapshot.cpuTemp }
     public var gpuTemp: Double? { snapshot.gpuTemp }
     public var batteryTemp: Double? { snapshot.batteryTemp }
@@ -422,10 +33,16 @@ class FanViewModel: ObservableObject {
     private var isLoadingSettings = false
     private var isSystemSleeping = false
     private var isSyncingProfileRules = false
+    private var isFlushingPersistence = false
+    private var hasSyncedInitialHardwareState = false
+    private var needsFanDetailsSync = true
+    private var needsHistoryReloadOnReveal = false
+    private var uiPollTickCount: UInt8 = 0
+    private var cachedHelperPath: String? = nil
 
     // MARK: - Debounced Persistence Flags (Zero Synchronous JSON Encoding While Dragging Sliders)
+    private var pendingSyncRulesToProfile = false
     private var pendingSaveProfiles = false
-    private var pendingSaveRules = false
     private var pendingSaveAppRules = false
     private var pendingSaveEmergencyLimits = false
     private var persistWorkItem: DispatchWorkItem? = nil
@@ -464,8 +81,14 @@ class FanViewModel: ObservableObject {
             scheduleDebouncedPersistence()
         }
     }
-    @Published var isEmergencyOverrideActive: Bool = false
-    @Published var emergencyReason: String? = nil
+    var isEmergencyOverrideActive: Bool {
+        get { telemetry.isEmergencyOverrideActive }
+        set { telemetry.isEmergencyOverrideActive = newValue }
+    }
+    var emergencyReason: String? {
+        get { telemetry.emergencyReason }
+        set { telemetry.emergencyReason = newValue }
+    }
 
     @Published var autoResetOnQuit: Bool = true {
         didSet {
@@ -479,19 +102,31 @@ class FanViewModel: ObservableObject {
             UserDefaults.standard.set(autoResetOnSleep, forKey: "autoResetOnSleep")
         }
     }
-    @Published var coolDown: CoolDownState = CoolDownState()
+    var coolDown: CoolDownState {
+        get { telemetry.coolDown }
+        set { telemetry.coolDown = newValue }
+    }
     private var coolDownTimer: DispatchSourceTimer? = nil
 
     // MARK: - Tier 2: System Context (Power, Thermal Pressure, Spike Filter)
-    @Published var powerSource: PowerSource = .unknown
-    @Published var isLowPowerMode: Bool = false
-    @Published var thermalLevel: SystemThermalLevel = .nominal
+    var powerSource: PowerSource {
+        get { telemetry.powerSource }
+        set { telemetry.powerSource = newValue }
+    }
+    var isLowPowerMode: Bool {
+        get { telemetry.isLowPowerMode }
+        set { telemetry.isLowPowerMode = newValue }
+    }
+    var thermalLevel: SystemThermalLevel {
+        get { telemetry.thermalLevel }
+        set { telemetry.thermalLevel = newValue }
+    }
     @Published var isManualOverrideActive: Bool = false
 
     // MARK: - Tier 3: Profiles, Power Auto-Switch & App-Aware
     @Published var profiles: [FanProfile] = FanProfile.defaultProfiles {
         didSet {
-            guard !isLoadingSettings else { return }
+            guard !isLoadingSettings, !isFlushingPersistence else { return }
             pendingSaveProfiles = true
             scheduleDebouncedPersistence()
         }
@@ -593,13 +228,28 @@ class FanViewModel: ObservableObject {
     var isAppWindowVisible: Bool {
         get { mainWindowState.isVisible }
         set {
-            guard mainWindowState.isVisible != newValue else { return }
-            mainWindowState.isVisible = newValue
-            if newValue {
-                syncUIOnReveal()
+            setMainWindowOpen(newValue ? true : mainWindowState.isOpen, visible: newValue)
+        }
+    }
+
+    func setMainWindowOpen(_ isOpen: Bool, visible isVisible: Bool) {
+        let wasOpen = mainWindowState.isOpen
+        let wasVisible = mainWindowState.isVisible
+        guard wasOpen != isOpen || wasVisible != isVisible else { return }
+
+        if wasOpen != isOpen {
+            mainWindowState.isOpen = isOpen
+            if isOpen {
                 expand()
             } else {
                 shrink()
+            }
+        }
+
+        if wasVisible != isVisible {
+            mainWindowState.isVisible = isVisible
+            if isVisible {
+                syncUIOnReveal()
             }
             reconfigureCoolDownTimerForVisibility()
             updateTimerFrequency()
@@ -630,15 +280,10 @@ class FanViewModel: ObservableObject {
     
     @Published var rules: [TriggerRule] = [] {
         didSet {
-            guard !isLoadingSettings else { return }
-            pendingSaveRules = true
-            if !isSyncingProfileRules, let activeId = activeProfileId,
-               let idx = profiles.firstIndex(where: { $0.id == activeId }),
-               profiles[idx].rules != rules {
-                profiles[idx].rules = rules
-            } else {
-                scheduleDebouncedPersistence()
-            }
+            guard !isLoadingSettings, !isSyncingProfileRules else { return }
+            pendingSyncRulesToProfile = true
+            pendingSaveProfiles = true
+            scheduleDebouncedPersistence()
         }
     }
     @Published var isRulesEngineEnabled: Bool = false {
@@ -664,7 +309,7 @@ class FanViewModel: ObservableObject {
     private var ruleFirstExceededAt: [UUID: Date] = [:]
     private var activeRuleIDs: Set<UUID> = []
     private let ruleHysteresisCelsius: Double = 2.0
-    private let ruleSpeedDeadbandPercent: Double = 2.0
+    private let ruleSpeedDeadbandPercent: Double = 5.0
     
     private var timerSource: DispatchSourceTimer? = nil
     private var windowStateTask: Task<Void, Never>? = nil
@@ -674,11 +319,26 @@ class FanViewModel: ObservableObject {
     private nonisolated let historyStore = TempHistoryStore()
     
     var helperPath: String {
+        if let cached = cachedHelperPath {
+            return cached
+        }
+        return resolveHelperPath()
+    }
+
+    @discardableResult
+    private func resolveHelperPath() -> String {
         let bundleHelper = Bundle.main.bundlePath + "/Contents/MacOS/smc-helper"
         if FileManager.default.fileExists(atPath: bundleHelper) {
+            cachedHelperPath = bundleHelper
             return bundleHelper
         }
-        return FileManager.default.currentDirectoryPath + "/smc-helper"
+        let localHelper = FileManager.default.currentDirectoryPath + "/smc-helper"
+        if FileManager.default.fileExists(atPath: localHelper) {
+            cachedHelperPath = localHelper
+        } else {
+            cachedHelperPath = nil
+        }
+        return localHelper
     }
     
     init() {
@@ -746,6 +406,11 @@ class FanViewModel: ObservableObject {
     }
 
     private func syncUIOnReveal() {
+        needsFanDetailsSync = true
+        if needsHistoryReloadOnReveal && mainWindowState.isOpen {
+            needsHistoryReloadOnReveal = false
+            expand()
+        }
         // Immediately expose latest cached reading so UI never flashes stale/empty values
         if snapshot != latestSnapshot {
             snapshot = latestSnapshot
@@ -764,8 +429,9 @@ class FanViewModel: ObservableObject {
     }
     
     func expand() {
+        needsHistoryReloadOnReveal = false
         historyStore.loadAll { [weak self] records in
-            guard let self = self, self.isAppWindowVisible else { return }
+            guard let self = self, self.mainWindowState.isOpen else { return }
             self.tempHistory = records
             if self.lastHistoryRecordTime == nil {
                 self.lastHistoryRecordTime = records.last?.timestamp
@@ -774,6 +440,7 @@ class FanViewModel: ObservableObject {
     }
     
     func shrink() {
+        needsHistoryReloadOnReveal = false
         tempHistory.removeAll(keepingCapacity: false)
         historyStore.releaseMemoryCache()
     }
@@ -781,7 +448,7 @@ class FanViewModel: ObservableObject {
     private func setupNotificationObservers() {
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(handleWindowNotification), name: NSWindow.didBecomeKeyNotification, object: nil)
-        nc.addObserver(self, selector: #selector(handleWindowNotification), name: NSWindow.didResignKeyNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleWindowNotification), name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleWindowNotification), name: NSWindow.willCloseNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleWindowNotification), name: NSWindow.didMiniaturizeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleWindowNotification), name: NSWindow.didDeminiaturizeNotification, object: nil)
@@ -820,6 +487,7 @@ class FanViewModel: ObservableObject {
 
     @objc private func handleSystemDidWake() {
         isSystemSleeping = false
+        needsFanDetailsSync = true
         contextMonitor.refreshPowerState()
         contextMonitor.refreshThermalState()
         updateTimerFrequency()
@@ -843,18 +511,22 @@ class FanViewModel: ObservableObject {
     }
     
     private func updateWindowVisibility() {
-        let isVisible = NSApplication.shared.windows.contains { window in
-            guard window.identifier?.rawValue == "main-window" else { return false }
-            return window.isVisible && !window.isMiniaturized
+        var isOpen = false
+        var isUnoccluded = false
+        for window in NSApplication.shared.windows where window.identifier?.rawValue == "main-window" {
+            if window.isVisible && !window.isMiniaturized {
+                isOpen = true
+                if window.occlusionState.contains(.visible) {
+                    isUnoccluded = true
+                }
+            }
         }
-        if self.isAppWindowVisible != isVisible {
-            self.isAppWindowVisible = isVisible
-        }
+        setMainWindowOpen(isOpen, visible: isOpen && isUnoccluded)
     }
     
     func checkAuthorization() {
-        let path = helperPath
-        guard FileManager.default.fileExists(atPath: path) else {
+        let path = resolveHelperPath()
+        guard cachedHelperPath != nil else {
             self.isAuthorized = false
             return
         }
@@ -870,8 +542,8 @@ class FanViewModel: ObservableObject {
     }
     
     func authorize() {
-        let path = helperPath
-        guard FileManager.default.fileExists(atPath: path) else {
+        let path = resolveHelperPath()
+        guard cachedHelperPath != nil else {
             self.errorMessage = "Helper tool 'smc-helper' not found. Please verify project compilation."
             return
         }
@@ -1033,7 +705,18 @@ class FanViewModel: ObservableObject {
             needsHistorySample = true
         }
 
-        let includeFanDetails = uiVisible
+        let includeFanDetails: Bool
+        if !hasSyncedInitialHardwareState || needsFanDetailsSync {
+            includeFanDetails = true
+            needsFanDetailsSync = false
+        } else if uiVisible {
+            // Poll F*Tg and F*Md every 4th UI tick (~6s) instead of every 1.5s, cutting 4 IOKit calls on 75% of ticks
+            includeFanDetails = (uiPollTickCount & 3) == 0
+            uiPollTickCount &+= 1
+        } else {
+            includeFanDetails = false
+        }
+
         let tempScope: SMCSensorCache.TempReadScope
         if uiVisible || rulesActive || safetyActive || needsHistorySample {
             tempScope = .all
@@ -1050,16 +733,26 @@ class FanViewModel: ObservableObject {
         DispatchQueue.global(qos: qos).async { [weak self] in
             autoreleasepool {
                 guard let self = self else { return }
+                let signpostState = PerfLog.signposter.beginInterval("SMC.ReadSnapshot")
                 let newSnapshot = self.sensorCache.readSnapshot(
                     includeFanDetails: includeFanDetails,
                     tempScope: tempScope,
                     previous: previousSnapshot
                 )
+                PerfLog.signposter.endInterval("SMC.ReadSnapshot", signpostState)
                 
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
                     if let newSnapshot = newSnapshot {
                         self.latestSnapshot = newSnapshot
+                        if !self.hasSyncedInitialHardwareState {
+                            self.hasSyncedInitialHardwareState = true
+                            if !self.isRulesEngineEnabled && !self.coolDown.isActive && !self.isEmergencyOverrideActive,
+                               newSnapshot.fans.contains(where: { $0.mode == .forced }) {
+                                self.isManualOverrideActive = true
+                                self.updateTimerFrequency()
+                            }
+                        }
                         self.updateMenuIconState(from: newSnapshot)
 
                         // Only publish to SwiftUI when a window or menu bar popover is actually visible
@@ -1090,14 +783,20 @@ class FanViewModel: ObservableObject {
     }
     
     private func enqueueHelper(_ command: HelperCommandExecutor.Command) {
-        let path = helperPath
-        guard FileManager.default.fileExists(atPath: path) else { return }
-        helperExecutor.enqueue(path: path, command: command)
+        guard let path = cachedHelperPath ?? (FileManager.default.fileExists(atPath: resolveHelperPath()) ? cachedHelperPath : nil) else {
+            return
+        }
+        helperExecutor.enqueue(path: path, command: command) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.needsFanDetailsSync = true
+            }
+        }
     }
 
     private func runHelperSync(_ command: HelperCommandExecutor.Command) {
-        let path = helperPath
-        guard FileManager.default.fileExists(atPath: path) else { return }
+        guard let path = cachedHelperPath ?? (FileManager.default.fileExists(atPath: resolveHelperPath()) ? cachedHelperPath : nil) else {
+            return
+        }
         helperExecutor.runSync(path: path, command: command)
     }
     
@@ -1431,6 +1130,7 @@ class FanViewModel: ObservableObject {
 
     // MARK: - Tier 3: Profile Management & App-Aware Engine
     func selectProfile(_ id: UUID?) {
+        syncPendingRulesToActiveProfileIfNeeded()
         isManualOverrideActive = false
         cancelCoolDownState()
 
@@ -1465,6 +1165,7 @@ class FanViewModel: ObservableObject {
     }
 
     func deleteProfile(_ id: UUID) {
+        syncPendingRulesToActiveProfileIfNeeded()
         guard let idx = profiles.firstIndex(where: { $0.id == id && !$0.isBuiltIn }) else { return }
         profiles.remove(at: idx)
         appRules.removeAll { $0.profileId == id }
@@ -1531,6 +1232,21 @@ class FanViewModel: ObservableObject {
     }
 
     // MARK: - Coalesced Debounced Persistence
+    @discardableResult
+    private func syncPendingRulesToActiveProfileIfNeeded() -> Bool {
+        guard pendingSyncRulesToProfile else { return false }
+        pendingSyncRulesToProfile = false
+        isFlushingPersistence = true
+        defer { isFlushingPersistence = false }
+        if let activeId = activeProfileId,
+           let idx = profiles.firstIndex(where: { $0.id == activeId }),
+           profiles[idx].rules != rules {
+            profiles[idx].rules = rules
+            return true
+        }
+        return false
+    }
+
     private func scheduleDebouncedPersistence() {
         persistWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -1543,18 +1259,13 @@ class FanViewModel: ObservableObject {
     private func flushPendingPersistenceNow() {
         persistWorkItem?.cancel()
         persistWorkItem = nil
+        let didEditRules = syncPendingRulesToActiveProfileIfNeeded()
         let defaults = UserDefaults.standard
 
         if pendingSaveProfiles {
             pendingSaveProfiles = false
             if let encoded = try? JSONEncoder().encode(profiles) {
                 defaults.set(encoded, forKey: "fanProfiles")
-            }
-        }
-        if pendingSaveRules {
-            pendingSaveRules = false
-            if let encoded = try? JSONEncoder().encode(rules) {
-                defaults.set(encoded, forKey: "triggerRules")
             }
         }
         if pendingSaveAppRules {
@@ -1567,6 +1278,10 @@ class FanViewModel: ObservableObject {
             pendingSaveEmergencyLimits = false
             defaults.set(emergencyCpuTemp, forKey: "emergencyCpuTemp")
             defaults.set(emergencyBatteryTemp, forKey: "emergencyBatteryTemp")
+        }
+
+        if didEditRules && isRulesEngineEnabled && !isSystemSleeping {
+            evaluateRules()
         }
     }
     
@@ -1621,7 +1336,7 @@ class FanViewModel: ObservableObject {
             appRules = decodedAppRules
         }
 
-        // Load rules: prefer active profile's rules, fallback to legacy UserDefaults triggerRules
+        // Load rules: prefer active profile's rules, fallback to legacy UserDefaults triggerRules migration
         if let active = activeProfile {
             rules = active.rules
         } else if let data = defaults.data(forKey: "triggerRules"),
@@ -1720,7 +1435,7 @@ class FanViewModel: ObservableObject {
         activeRuleIDs = nextActiveRuleIDs
         
         if let rawTarget = maxTargetPercent {
-            // Quantize to 2% increments and apply deadband to avoid spamming smc-helper on minor temp jitter
+            // Quantize to 5% increments (matching UI slider steps) and apply deadband to avoid spamming smc-helper on minor temp jitter
             let quantizedPercent = (rawTarget / ruleSpeedDeadbandPercent).rounded() * ruleSpeedDeadbandPercent
             let needsUpdate = !wasRuleApplied || abs((lastSetSpeedPercent ?? -100) - quantizedPercent) >= ruleSpeedDeadbandPercent
             if needsUpdate {
@@ -1793,17 +1508,7 @@ class FanViewModel: ObservableObject {
 
     // MARK: - Tier 4: CSV Export
     func generateHistoryCSV() -> String {
-        var lines: [String] = ["timestamp,cpu_c,gpu_c,battery_c,fan_rpm"]
-        lines.reserveCapacity(tempHistory.count + 1)
-        for rec in tempHistory {
-            let ts = Self.csvDateFormatter.string(from: rec.timestamp)
-            let cpu = rec.cpu.map { String(format: "%.1f", $0) } ?? ""
-            let gpu = rec.gpu.map { String(format: "%.1f", $0) } ?? ""
-            let batt = rec.battery.map { String(format: "%.1f", $0) } ?? ""
-            let rpm = rec.fanRPM.map { "\($0)" } ?? ""
-            lines.append("\(ts),\(cpu),\(gpu),\(batt),\(rpm)")
-        }
-        return lines.joined(separator: "\n")
+        TempRecord.exportCSV(tempHistory)
     }
     
     // MARK: - Temperature History Management
@@ -1828,10 +1533,13 @@ class FanViewModel: ObservableObject {
         
         if isAppWindowVisible {
             historyStore.append(record, isWindowVisible: true) { [weak self] updated in
-                guard let self = self, self.isAppWindowVisible else { return }
+                guard let self = self, self.mainWindowState.isOpen else { return }
                 self.tempHistory = updated
             }
         } else {
+            if mainWindowState.isOpen {
+                needsHistoryReloadOnReveal = true
+            }
             // Buffer in RAM and flush every 5 minutes in background with zero chart memory overhead
             historyStore.append(record, isWindowVisible: false)
         }
@@ -1856,7 +1564,7 @@ class FanViewModel: ObservableObject {
                 do {
                     try service.register()
                 } catch {
-                    print("Failed to register SMAppService: \(error)")
+                    PerfLog.smc.error("Failed to register SMAppService: \(error.localizedDescription, privacy: .public)")
                     DispatchQueue.main.async {
                         self.launchAtStartup = false
                     }
@@ -1865,7 +1573,7 @@ class FanViewModel: ObservableObject {
                 do {
                     try service.unregister()
                 } catch {
-                    print("Failed to unregister SMAppService: \(error)")
+                    PerfLog.smc.error("Failed to unregister SMAppService: \(error.localizedDescription, privacy: .public)")
                     DispatchQueue.main.async {
                         self.launchAtStartup = true
                     }

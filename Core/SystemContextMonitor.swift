@@ -132,7 +132,7 @@ final class SystemContextMonitor {
         if let source = IOPSNotificationCreateRunLoopSource({ ctx in
             guard let ctx = ctx else { return }
             let monitor = Unmanaged<SystemContextMonitor>.fromOpaque(ctx).takeUnretainedValue()
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 monitor.refreshPowerState()
             }
         }, context)?.takeRetainedValue() {

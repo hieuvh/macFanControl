@@ -12,15 +12,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        // Close only the default blank window created by SwiftUI at launch, preserving MenuBarExtra windows
-        for window in NSApplication.shared.windows {
-            if window.styleMask.contains(.titled) {
-                window.close()
-            }
-        }
-    }
-    
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return false
     }
@@ -45,7 +36,7 @@ private struct MainWindowHostView: View {
     let viewModel: FanViewModel
 
     var body: some View {
-        if windowState.isVisible {
+        if windowState.isOpen {
             ContentView(viewModel: viewModel)
                 .preferredColorScheme(.dark)
         }
@@ -150,7 +141,23 @@ struct FanControlApp: App {
     }
     
     var body: some Scene {
-        WindowGroup(id: "main-window") {
+        MenuBarExtra {
+            MenuBarPopoverView(
+                viewModel: container.viewModel,
+                telemetry: container.viewModel.telemetry
+            )
+            .onAppear {
+                wireURLDelegate()
+            }
+        } label: {
+            MenuBarLabelView(iconState: container.viewModel.menuIconState)
+                .onAppear {
+                    wireURLDelegate()
+                }
+        }
+        .menuBarExtraStyle(.window)
+
+        Window("macFanControl", id: "main-window") {
             MainWindowHostView(
                 windowState: container.viewModel.mainWindowState,
                 viewModel: container.viewModel
@@ -163,19 +170,6 @@ struct FanControlApp: App {
             }
         }
         .windowStyle(HiddenTitleBarWindowStyle())
-        
-        MenuBarExtra {
-            MenuBarPopoverView(viewModel: container.viewModel)
-                .onAppear {
-                    wireURLDelegate()
-                }
-        } label: {
-            MenuBarLabelView(iconState: container.viewModel.menuIconState)
-                .onAppear {
-                    wireURLDelegate()
-                }
-        }
-        .menuBarExtraStyle(.window)
     }
 
     private func wireURLDelegate() {

@@ -1,22 +1,21 @@
 import SwiftUI
-import Combine
 
 struct HeroFanDial: View {
     let fan: FanJSON
-    @ObservedObject var viewModel: FanViewModel
-    
+    let viewModel: FanViewModel
+    let isActive: Bool
+
     @State private var sliderVal: Double = 0.0
     @State private var isEditingSlider: Bool = false
-    @State private var sliderPublisher = PassthroughSubject<Double, Never>()
-    @State private var animatableSpeed: Double = 0.0
-    
-    init(fan: FanJSON, viewModel: FanViewModel) {
+    @State private var sliderDebounceTask: Task<Void, Never>? = nil
+
+    init(fan: FanJSON, viewModel: FanViewModel, isActive: Bool) {
         self.fan = fan
         self.viewModel = viewModel
-        _sliderVal = State(initialValue: Double(fan.targetSpeed))
-        _animatableSpeed = State(initialValue: Double(fan.currentSpeed))
+        self.isActive = isActive
+        _sliderVal = State(initialValue: Double(fan.targetSpeed > 0 ? fan.targetSpeed : fan.currentSpeed))
     }
-    
+
     var body: some View {
         VStack(spacing: 16) {
             // Hero Circular Dial
@@ -24,14 +23,38 @@ struct HeroFanDial: View {
                 Circle()
                     .stroke(Color.white.opacity(0.1), lineWidth: 10)
                     .frame(width: 150, height: 150)
-                
-                SpinningFanView(currentSpeed: animatableSpeed, maxSpeed: Double(fan.maxSpeed), isActive: viewModel.isAppWindowVisible)
+
+                SpinningFanView(
+                    currentSpeed: Double(fan.currentSpeed),
+                    maxSpeed: Double(fan.maxSpeed),
+                    isActive: isActive
+                )
+                .equatable()
             }
-            .padding(.vertical, 10)
-            
+            .padding(.top, 10)
+
+            // Live Actual RPM Readout & Mode Badge
+            VStack(spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(verbatim: "\(fan.currentSpeed)")
+                        .font(.system(size: 22, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                    Text("RPM")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.gray)
+                }
+
+                Text(fan.mode.isAutomatic ? "Auto" : "Manual")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(fan.mode.isAutomatic ? .white.opacity(0.6) : .teal)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(fan.mode.isAutomatic ? Color.white.opacity(0.06) : Color.teal.opacity(0.14))
+                    .cornerRadius(5)
+            }
+
             // Speed Controls
             VStack(spacing: 12) {
-                // Slider Label
                 HStack {
                     Text("Target")
                         .font(.system(size: 11, weight: .medium))
@@ -41,8 +64,7 @@ struct HeroFanDial: View {
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(.teal)
                 }
-                
-                // Slider
+
                 let sliderLower = Double(fan.minSpeed)
                 let sliderUpper = Double(max(fan.maxSpeed, fan.minSpeed + 1))
                 Slider(
@@ -51,29 +73,38 @@ struct HeroFanDial: View {
                     onEditingChanged: { editing in
                         isEditingSlider = editing
                         if !editing {
+                            sliderDebounceTask?.cancel()
+                            sliderDebounceTask = nil
                             viewModel.changeFanSpeed(fanId: fan.id, speed: Int(sliderVal))
                         }
                     }
                 )
                 .accentColor(.teal)
-                
-                // Presets
-                HStack(spacing: 8) {
-                    presetButton(title: "Auto", isAuto: true)
-                    presetButton(title: "20%", val: getSpeedForPercentage(0.20))
-                    presetButton(title: "50%", val: getSpeedForPercentage(0.50))
-                    presetButton(title: "80%", val: getSpeedForPercentage(0.80))
-                    presetButton(title: "Max", val: Double(fan.maxSpeed))
-                }
+
+                FanPresetBar(
+                    fan: fan,
+                    activeTargetSpeed: sliderVal,
+                    compact: false,
+                    onAuto: {
+                        sliderDebounceTask?.cancel()
+                        sliderDebounceTask = nil
+                        viewModel.changeFanMode(fanId: fan.id, mode: .automatic)
+                    },
+                    onSelectSpeed: { val in
+                        sliderDebounceTask?.cancel()
+                        sliderDebounceTask = nil
+                        sliderVal = val
+                        viewModel.changeFanSpeed(fanId: fan.id, speed: Int(val))
+                    }
+                )
             }
             .padding(.horizontal, 20)
 
-            // Title and Spinning Fan Icon
             HStack {
                 Text(fan.name)
                     .font(.system(size: 15, weight: .medium))
             }
-            .padding(.vertical, 20)
+            .padding(.vertical, 16)
         }
         .padding(.top, 20)
         .background(Color.white.opacity(0.05))
@@ -82,66 +113,28 @@ struct HeroFanDial: View {
             RoundedRectangle(cornerRadius: 20)
                 .stroke(Color.white.opacity(0.1), lineWidth: 1)
         )
-        // Keep slider synchronized with system status updates if user is not actively dragging it
         .onChange(of: fan.targetSpeed) { newTarget in
-            if !isEditingSlider {
+            if !isEditingSlider && newTarget > 0 {
                 sliderVal = Double(newTarget)
             }
         }
-        // Smoothly interpolate the visual RPM number towards the newest hardware snapshot
-        .onChange(of: fan.currentSpeed) { newSpeed in
-            withAnimation(.linear(duration: 1.5)) {
-                animatableSpeed = Double(newSpeed)
-            }
-        }
-        // Publish slider changes while dragging
         .onChange(of: sliderVal) { newValue in
-            if isEditingSlider {
-                sliderPublisher.send(newValue)
+            guard isEditingSlider else { return }
+            let targetRPM = Int(newValue)
+            let targetFanId = fan.id
+            sliderDebounceTask?.cancel()
+            sliderDebounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+                viewModel.changeFanSpeed(fanId: targetFanId, speed: targetRPM)
             }
-        }
-        // Debounce continuous drag events to prevent spamming the SMC helper
-        .onReceive(sliderPublisher.debounce(for: .seconds(0.15), scheduler: RunLoop.main)) { debouncedVal in
-            viewModel.changeFanSpeed(fanId: fan.id, speed: Int(debouncedVal))
         }
         .onAppear {
-            animatableSpeed = Double(fan.currentSpeed)
             sliderVal = Double(fan.targetSpeed > 0 ? fan.targetSpeed : fan.currentSpeed)
         }
-    }
-    
-    func getSpeedForPercentage(_ pct: Double) -> Double {
-        let range = Double(fan.maxSpeed - fan.minSpeed)
-        return Double(fan.minSpeed) + range * pct
-    }
-    
-    func presetButton(title: String, isAuto: Bool = false, val: Double = 0) -> some View {
-        let isActive = isAuto ? fan.mode.isAutomatic : (fan.mode == .forced && abs(sliderVal - val) <= 2.0)
-        
-        return Button(action: {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                if isAuto {
-                    viewModel.changeFanMode(fanId: fan.id, mode: .automatic)
-                } else {
-                    sliderVal = val
-                    viewModel.changeFanSpeed(fanId: fan.id, speed: Int(val))
-                }
-            }
-        }) {
-            Text(title)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .foregroundColor(isActive ? .teal : .white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background(isActive ? Color.teal.opacity(0.1) : Color.white.opacity(0.02))
-                .cornerRadius(4)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(isActive ? Color.teal.opacity(0.5) : Color.white.opacity(0.1), lineWidth: 1)
-                )
+        .onDisappear {
+            sliderDebounceTask?.cancel()
+            sliderDebounceTask = nil
         }
-        .buttonStyle(PlainButtonStyle())
     }
 }

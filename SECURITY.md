@@ -2,20 +2,28 @@
 
 ## Supported Versions
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
-
 | Version | Supported          |
 | ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+| 1.x     | :white_check_mark: |
+
+macFanControl supports Apple Silicon Macs (M1/M2/M3/M4/M5+) running macOS 13.0 or later.
+
+## Security Model
+
+- **Unprivileged Telemetry**: The GUI app reads SMC sensor values and fan speeds directly without elevated privileges.
+- **Privileged Fan Control (`smc-helper`)**: Writing SMC fan mode and target RPM registers requires root privileges. During one-time setup, the bundled `smc-helper` CLI is configured as `root:wheel` with mode `4755` (setuid root).
+- **Hardware Safeguards**:
+  - `smc-helper` validates `fanId` (`0...9`) and clamps target speeds to each fan's hardware `minSpeed...maxSpeed` range.
+  - Emergency thermal override boosts fans to 100% when CPU, GPU, or battery temperatures exceed configured safety limits.
+  - Optional auto-reset returns fans to macOS automatic control on quit and before system sleep.
 
 ## Reporting a Vulnerability
 
-Use this section to tell people how to report a vulnerability.
+Please report security vulnerabilities privately via **GitHub Security Advisories** in this repository rather than opening a public issue with exploit details.
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+Include:
+- A clear description of the vulnerability and its potential impact (especially anything affecting `smc-helper` privilege boundaries).
+- Steps to reproduce or a proof of concept.
+- Your macOS version, Mac model/chip, and app build version.
+
+We aim to acknowledge reports within a few days and provide a fix or mitigation plan once the issue is confirmed.

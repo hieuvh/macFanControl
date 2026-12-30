@@ -2,32 +2,84 @@
 //  SMC.swift
 //  Fan Control
 //
-//  Created by Pair Programming Agent.
 //  Based on Serhiy Mytrovtsiy's SMC implementation for Stats.
+//  Optimized for zero-allocation UInt32 FourCharCode lookups and os_unfair_lock.
 //
 
-import Foundation
+import Darwin
 import IOKit
+import os.lock
 
-internal enum SMCDataType: String {
-    case UI8 = "ui8 "
-    case UI16 = "ui16"
-    case UI32 = "ui32"
-    case SP1E = "sp1e"
-    case SP3C = "sp3c"
-    case SP4B = "sp4b"
-    case SP5A = "sp5a"
-    case SPA5 = "spa5"
-    case SP69 = "sp69"
-    case SP78 = "sp78"
-    case SP87 = "sp87"
-    case SP96 = "sp96"
-    case SPB4 = "spb4"
-    case SPF0 = "spf0"
-    case FLT = "flt "
-    case FPE2 = "fpe2"
-    case FP2E = "fp2e"
-    case FDS = "{fds"
+@inline(__always)
+public func smcFourCC(_ s: StaticString) -> UInt32 {
+    precondition(s.utf8CodeUnitCount == 4)
+    let p = s.utf8Start
+    return (UInt32(p[0]) << 24) | (UInt32(p[1]) << 16) | (UInt32(p[2]) << 8) | UInt32(p[3])
+}
+
+internal enum SMCDataTypeCode {
+    static let UI8  = smcFourCC("ui8 ")
+    static let UI16 = smcFourCC("ui16")
+    static let UI32 = smcFourCC("ui32")
+    static let SP1E = smcFourCC("sp1e")
+    static let SP3C = smcFourCC("sp3c")
+    static let SP4B = smcFourCC("sp4b")
+    static let SP5A = smcFourCC("sp5a")
+    static let SP69 = smcFourCC("sp69")
+    static let SP78 = smcFourCC("sp78")
+    static let SP87 = smcFourCC("sp87")
+    static let SP96 = smcFourCC("sp96")
+    static let SPA5 = smcFourCC("spa5")
+    static let SPB4 = smcFourCC("spb4")
+    static let SPF0 = smcFourCC("spf0")
+    static let FLT  = smcFourCC("flt ")
+    static let FPE2 = smcFourCC("fpe2")
+}
+
+internal enum SMCWellKnownKey {
+    static let fanCount = smcFourCC("FNum")
+    static let fanForceBits = smcFourCC("FS! ")
+    static let fanTest = smcFourCC("Ftst")
+    static let fan0ModeLower = smcFourCC("F0md")
+
+    @inline(__always)
+    static func fanKey(index: Int, suffix0: UInt8, suffix1: UInt8) -> UInt32 {
+        let digit = UInt32(UInt8(ascii: "0") &+ UInt8(index))
+        return (UInt32(UInt8(ascii: "F")) << 24) | (digit << 16) | (UInt32(suffix0) << 8) | UInt32(suffix1)
+    }
+
+    @inline(__always)
+    static func fanActual(_ id: Int) -> UInt32 {
+        fanKey(index: id, suffix0: UInt8(ascii: "A"), suffix1: UInt8(ascii: "c"))
+    }
+
+    @inline(__always)
+    static func fanTarget(_ id: Int) -> UInt32 {
+        fanKey(index: id, suffix0: UInt8(ascii: "T"), suffix1: UInt8(ascii: "g"))
+    }
+
+    @inline(__always)
+    static func fanMin(_ id: Int) -> UInt32 {
+        fanKey(index: id, suffix0: UInt8(ascii: "M"), suffix1: UInt8(ascii: "n"))
+    }
+
+    @inline(__always)
+    static func fanMax(_ id: Int) -> UInt32 {
+        fanKey(index: id, suffix0: UInt8(ascii: "M"), suffix1: UInt8(ascii: "x"))
+    }
+
+    @inline(__always)
+    static func fanMode(_ id: Int, isLower: Bool) -> UInt32 {
+        fanKey(index: id, suffix0: isLower ? UInt8(ascii: "m") : UInt8(ascii: "M"), suffix1: UInt8(ascii: "d"))
+    }
+
+    @inline(__always)
+    static func allowsZeroValue(_ keyCode: UInt32) -> Bool {
+        if keyCode == fanForceBits { return true }
+        let low16 = keyCode & 0xFFFF
+        // "Md" = 0x4D64, "md" = 0x6D64
+        return low16 == 0x4D64 || low16 == 0x6D64
+    }
 }
 
 internal enum SMCKeys: UInt8 {
@@ -56,6 +108,13 @@ internal struct SMCKeyData_t {
                             UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
                             UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
                             UInt8, UInt8, UInt8, UInt8)
+
+    static let zeroBytes: SMCBytes_t = (
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0
+    )
 
     struct vers_t {
         var major: CUnsignedChar = 0
@@ -88,33 +147,46 @@ internal struct SMCKeyData_t {
     var status: UInt8 = 0
     var data8: UInt8 = 0
     var data32: UInt32 = 0
-    var bytes: SMCBytes_t = (UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-                             UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-                             UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-                             UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-                             UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-                             UInt8(0), UInt8(0))
+    var bytes: SMCBytes_t = SMCKeyData_t.zeroBytes
 }
 
+/// Stack-allocated SMC value buffer (zero heap allocations per read/write).
 internal struct SMCVal_t {
-    var key: String
+    var keyCode: UInt32
     var dataSize: UInt32 = 0
-    var dataType: String = ""
-    var bytes: [UInt8] = Array(repeating: 0, count: 32)
+    var dataType: UInt32 = 0
+    var bytes: SMCKeyData_t.SMCBytes_t = SMCKeyData_t.zeroBytes
 
-    init(_ key: String) {
-        self.key = key
+    @inline(__always)
+    init(keyCode: UInt32) {
+        self.keyCode = keyCode
+    }
+
+    @inline(__always)
+    var hasNonZeroByte: Bool {
+        let limit = min(Int(dataSize), 32)
+        guard limit > 0 else { return false }
+        return withUnsafeBytes(of: bytes) { raw in
+            for i in 0..<limit where raw[i] != 0 {
+                return true
+            }
+            return false
+        }
     }
 }
 
 extension FourCharCode {
+    @inline(__always)
     init?(fromString str: String) {
-        let utf8 = str.utf8
-        guard utf8.count == 4 else { return nil }
-
-        self = utf8.reduce(0) { sum, byte in
-            return sum << 8 | UInt32(byte)
+        var iter = str.utf8.makeIterator()
+        guard let b0 = iter.next(),
+              let b1 = iter.next(),
+              let b2 = iter.next(),
+              let b3 = iter.next(),
+              iter.next() == nil else {
+            return nil
         }
+        self = (UInt32(b0) << 24) | (UInt32(b1) << 16) | (UInt32(b2) << 8) | UInt32(b3)
     }
 
     func toString() -> String {
@@ -128,92 +200,90 @@ extension FourCharCode {
     }
 }
 
-extension UInt16 {
-    init(bytes: (UInt8, UInt8)) {
-        self = UInt16(bytes.0) << 8 | UInt16(bytes.1)
-    }
+@inline(__always)
+private func uint16FromBE(_ b0: UInt8, _ b1: UInt8) -> UInt16 {
+    (UInt16(b0) << 8) | UInt16(b1)
 }
 
-extension Int16 {
-    init(bytes: (UInt8, UInt8)) {
-        self = Int16(bitPattern: UInt16(bytes: bytes))
-    }
+@inline(__always)
+private func int16FromBE(_ b0: UInt8, _ b1: UInt8) -> Int16 {
+    Int16(bitPattern: uint16FromBE(b0, b1))
 }
 
-extension UInt32 {
-    init(bytes: (UInt8, UInt8, UInt8, UInt8)) {
-        self = UInt32(bytes.0) << 24 | UInt32(bytes.1) << 16 | UInt32(bytes.2) << 8 | UInt32(bytes.3)
-    }
+@inline(__always)
+private func uint32FromBE(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> UInt32 {
+    (UInt32(b0) << 24) | (UInt32(b1) << 16) | (UInt32(b2) << 8) | UInt32(b3)
 }
 
-extension Int {
-    init(fromFPE2 bytes: (UInt8, UInt8)) {
-        self = (Int(bytes.0) << 6) + (Int(bytes.1) >> 2)
-    }
+@inline(__always)
+private func floatFromLE(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Float {
+    let bits = UInt32(b0) | (UInt32(b1) << 8) | (UInt32(b2) << 16) | (UInt32(b3) << 24)
+    return Float(bitPattern: bits)
 }
 
-extension Float {
-    init?(_ bytes: [UInt8]) {
-        if bytes.count < 4 { return nil }
-        self = bytes.withUnsafeBytes {
-            return $0.load(fromByteOffset: 0, as: Self.self)
-        }
-    }
-
-    var bytes: [UInt8] {
-        withUnsafeBytes(of: self, Array.init)
-    }
+@inline(__always)
+private func leBytesFromFloat(_ value: Float) -> (UInt8, UInt8, UInt8, UInt8) {
+    let bits = value.bitPattern
+    return (
+        UInt8(truncatingIfNeeded: bits),
+        UInt8(truncatingIfNeeded: bits >> 8),
+        UInt8(truncatingIfNeeded: bits >> 16),
+        UInt8(truncatingIfNeeded: bits >> 24)
+    )
 }
 
-public class SMC {
+public final class SMC {
     public static let shared = SMC()
+
     private struct CachedKeyInfo {
         let dataSize: IOByteCount32
-        let dataType: String
+        let dataType: UInt32
     }
 
-    private let lock = NSRecursiveLock()
+    private let unfairLock: os_unfair_lock_t
     private var conn: io_connect_t = 0
     private var _fanModeKeyIsLower: Bool?
     private var keyInfoCache: [UInt32: CachedKeyInfo] = [:]
 
     public init() {
-        var result: kern_return_t
-        var iterator: io_iterator_t = 0
-        let device: io_object_t
+        unfairLock = .allocate(capacity: 1)
+        unfairLock.initialize(to: os_unfair_lock())
+        keyInfoCache.reserveCapacity(24)
 
+        var iterator: io_iterator_t = 0
         let matchingDictionary: CFMutableDictionary = IOServiceMatching("AppleSMC")
-        result = IOServiceGetMatchingServices(kIOMainPortDefault, matchingDictionary, &iterator)
+        var result = IOServiceGetMatchingServices(kIOMainPortDefault, matchingDictionary, &iterator)
         if result != kIOReturnSuccess {
-            print("Error IOServiceGetMatchingServices(): " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
+            let desc = mach_error_string(result).map { String(cString: $0) } ?? "unknown error"
+            fputs("Error IOServiceGetMatchingServices(): \(desc)\n", stderr)
             return
         }
 
-        device = IOIteratorNext(iterator)
+        let device = IOIteratorNext(iterator)
         IOObjectRelease(iterator)
         if device == 0 {
-            print("Error: No AppleSMC device found.")
+            fputs("Error: No AppleSMC device found.\n", stderr)
             return
         }
 
         result = IOServiceOpen(device, mach_task_self_, 0, &conn)
         IOObjectRelease(device)
         if result != kIOReturnSuccess {
-            print("Error IOServiceOpen(): " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
+            let desc = mach_error_string(result).map { String(cString: $0) } ?? "unknown error"
+            fputs("Error IOServiceOpen(): \(desc)\n", stderr)
             return
         }
     }
 
     deinit {
-        let result = self.close()
-        if result != kIOReturnSuccess && conn != 0 {
-            print("error close smc connection: " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
-        }
+        _ = self.close()
+        unfairLock.deinitialize(count: 1)
+        unfairLock.deallocate()
     }
 
     public func close() -> kern_return_t {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(unfairLock)
+        defer { os_unfair_lock_unlock(unfairLock) }
         if conn != 0 {
             let res = IOServiceClose(conn)
             conn = 0
@@ -223,208 +293,174 @@ public class SMC {
         return kIOReturnSuccess
     }
 
+    @inline(__always)
     public func getValue(_ key: String) -> Double? {
-        var result: kern_return_t = 0
-        var val: SMCVal_t = SMCVal_t(key)
-
-        result = read(&val)
-        if result != kIOReturnSuccess {
-            return nil
-        }
-
-        if val.dataSize > 0 {
-            // Filter empty data, but allow zero values for mode/status keys
-            if val.bytes.first(where: { $0 != 0 }) == nil && 
-                val.key != "FS! " && 
-                !val.key.hasSuffix("Md") && 
-                !val.key.hasSuffix("md") {
-                return nil
-            }
-
-            switch val.dataType {
-            case SMCDataType.UI8.rawValue:
-                return Double(val.bytes[0])
-            case SMCDataType.UI16.rawValue:
-                return Double(UInt16(bytes: (val.bytes[0], val.bytes[1])))
-            case SMCDataType.UI32.rawValue:
-                return Double(UInt32(bytes: (val.bytes[0], val.bytes[1], val.bytes[2], val.bytes[3])))
-            case SMCDataType.SP1E.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 16384.0
-            case SMCDataType.SP3C.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 4096.0
-            case SMCDataType.SP4B.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 2048.0
-            case SMCDataType.SP5A.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 1024.0
-            case SMCDataType.SP69.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 512.0
-            case SMCDataType.SP78.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 256.0
-            case SMCDataType.SP87.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 128.0
-            case SMCDataType.SP96.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 64.0
-            case SMCDataType.SPA5.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 32.0
-            case SMCDataType.SPB4.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1]))) / 16.0
-            case SMCDataType.SPF0.rawValue:
-                return Double(Int16(bytes: (val.bytes[0], val.bytes[1])))
-            case SMCDataType.FLT.rawValue:
-                let value: Float? = Float(val.bytes)
-                if value != nil {
-                    return Double(value!)
-                }
-                return nil
-            case SMCDataType.FPE2.rawValue:
-                return Double(Int(fromFPE2: (val.bytes[0], val.bytes[1])))
-            default:
-                return nil
-            }
-        }
-
-        return nil
+        guard let code = FourCharCode(fromString: key) else { return nil }
+        return getValue(keyCode: code, allowZeroBytes: SMCWellKnownKey.allowsZeroValue(code))
     }
 
-    public func getStringValue(_ key: String) -> String? {
-        var result: kern_return_t = 0
-        var val: SMCVal_t = SMCVal_t(key)
-
-        result = read(&val)
-        if result != kIOReturnSuccess {
+    /// Fast-path zero-allocation sensor read using a precomputed `UInt32` FourCharCode.
+    public func getValue(keyCode: UInt32, allowZeroBytes: Bool = false) -> Double? {
+        var val = SMCVal_t(keyCode: keyCode)
+        guard read(&val) == kIOReturnSuccess, val.dataSize > 0 else {
             return nil
         }
 
-        if val.dataSize > 0 {
-            if val.bytes.first(where: { $0 != 0}) == nil {
-                return nil
-            }
-
-            switch val.dataType {
-            case SMCDataType.FDS.rawValue:
-                let c1  = String(UnicodeScalar(val.bytes[4]))
-                let c2  = String(UnicodeScalar(val.bytes[5]))
-                let c3  = String(UnicodeScalar(val.bytes[6]))
-                let c4  = String(UnicodeScalar(val.bytes[7]))
-                let c5  = String(UnicodeScalar(val.bytes[8]))
-                let c6  = String(UnicodeScalar(val.bytes[9]))
-                let c7  = String(UnicodeScalar(val.bytes[10]))
-                let c8  = String(UnicodeScalar(val.bytes[11]))
-                let c9  = String(UnicodeScalar(val.bytes[12]))
-                let c10 = String(UnicodeScalar(val.bytes[13]))
-                let c11 = String(UnicodeScalar(val.bytes[14]))
-                let c12 = String(UnicodeScalar(val.bytes[15]))
-
-                return (c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12).trimmingCharacters(in: .whitespaces)
-            default:
-                return nil
-            }
+        if !allowZeroBytes && !val.hasNonZeroByte {
+            return nil
         }
 
-        return nil
+        let b0 = val.bytes.0
+        let b1 = val.bytes.1
+
+        switch val.dataType {
+        case SMCDataTypeCode.FLT:
+            guard val.dataSize >= 4 else { return nil }
+            return Double(floatFromLE(b0, b1, val.bytes.2, val.bytes.3))
+        case SMCDataTypeCode.SP78:
+            return Double(int16FromBE(b0, b1)) / 256.0
+        case SMCDataTypeCode.FPE2:
+            return Double((Int(b0) << 6) + (Int(b1) >> 2))
+        case SMCDataTypeCode.UI8:
+            return Double(b0)
+        case SMCDataTypeCode.UI16:
+            return Double(uint16FromBE(b0, b1))
+        case SMCDataTypeCode.UI32:
+            return Double(uint32FromBE(b0, b1, val.bytes.2, val.bytes.3))
+        case SMCDataTypeCode.SP1E:
+            return Double(int16FromBE(b0, b1)) / 16384.0
+        case SMCDataTypeCode.SP3C:
+            return Double(int16FromBE(b0, b1)) / 4096.0
+        case SMCDataTypeCode.SP4B:
+            return Double(int16FromBE(b0, b1)) / 2048.0
+        case SMCDataTypeCode.SP5A:
+            return Double(int16FromBE(b0, b1)) / 1024.0
+        case SMCDataTypeCode.SP69:
+            return Double(int16FromBE(b0, b1)) / 512.0
+        case SMCDataTypeCode.SP87:
+            return Double(int16FromBE(b0, b1)) / 128.0
+        case SMCDataTypeCode.SP96:
+            return Double(int16FromBE(b0, b1)) / 64.0
+        case SMCDataTypeCode.SPA5:
+            return Double(int16FromBE(b0, b1)) / 32.0
+        case SMCDataTypeCode.SPB4:
+            return Double(int16FromBE(b0, b1)) / 16.0
+        case SMCDataTypeCode.SPF0:
+            return Double(int16FromBE(b0, b1))
+        default:
+            return nil
+        }
+    }
+
+    private func isFanModeKeyLower() -> Bool {
+        os_unfair_lock_lock(unfairLock)
+        if let cached = _fanModeKeyIsLower {
+            os_unfair_lock_unlock(unfairLock)
+            return cached
+        }
+        os_unfair_lock_unlock(unfairLock)
+
+        var probe = SMCVal_t(keyCode: SMCWellKnownKey.fan0ModeLower)
+        let detected = (read(&probe) == kIOReturnSuccess && probe.dataSize > 0)
+
+        os_unfair_lock_lock(unfairLock)
+        _fanModeKeyIsLower = detected
+        os_unfair_lock_unlock(unfairLock)
+        return detected
+    }
+
+    public func fanModeKeyCode(_ id: Int) -> UInt32 {
+        SMCWellKnownKey.fanMode(id, isLower: isFanModeKeyLower())
     }
 
     public func fanModeKey(_ id: Int) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        if _fanModeKeyIsLower == nil {
-            var probe = SMCVal_t("F0md")
-            _fanModeKeyIsLower = read(&probe) == kIOReturnSuccess && probe.dataSize > 0
-        }
-        return (_fanModeKeyIsLower ?? false) ? "F\(id)md" : "F\(id)Md"
+        isFanModeKeyLower() ? "F\(id)md" : "F\(id)Md"
     }
 
-    public func setFanMode(_ id: Int, mode: FanMode) -> Bool {
+    public func setFanMode(_ id: Int, mode: FanMode, maxAttempts: Int = 10, delayMicros: UInt32 = 50_000) -> Bool {
+        let modeCode = fanModeKeyCode(id)
         if mode == .forced {
-            let modeKey = fanModeKey(id)
-            var checkVal = SMCVal_t(modeKey)
-            if read(&checkVal) == kIOReturnSuccess && checkVal.bytes[0] == 1 {
+            var checkVal = SMCVal_t(keyCode: modeCode)
+            if read(&checkVal) == kIOReturnSuccess && checkVal.bytes.0 == 1 {
                 return true
             }
             return unlockFanControl(fanId: id)
         } else {
-            let modeKey = fanModeKey(id)
-            let targetKey = "F\(id)Tg"
+            let targetCode = SMCWellKnownKey.fanTarget(id)
 
-            if self.getValue(modeKey) != nil {
-                var modeVal = SMCVal_t(modeKey)
-                let readResult = read(&modeVal)
-                guard readResult == kIOReturnSuccess else {
-                    print(smcError("read", key: modeKey, result: readResult))
-                    return false
-                }
-                if modeVal.bytes[0] != 0 {
-                    modeVal.bytes[0] = 0
-                    if !writeWithRetry(modeVal) { return false }
-                }
+            var modeVal = SMCVal_t(keyCode: modeCode)
+            if read(&modeVal) == kIOReturnSuccess && modeVal.bytes.0 != 0 {
+                modeVal.bytes.0 = 0
+                if !writeWithRetry(modeVal, maxAttempts: maxAttempts, delayMicros: delayMicros) { return false }
             }
 
-            var targetValue = SMCVal_t(targetKey)
+            var targetValue = SMCVal_t(keyCode: targetCode)
             let result = read(&targetValue)
             guard result == kIOReturnSuccess else {
-                print(smcError("read", key: targetKey, result: result))
+                fputs("\(smcError("read", keyCode: targetCode, result: result))\n", stderr)
                 return false
             }
 
-            let bytes = Float(0).bytes
-            if targetValue.bytes[0] == bytes[0] && targetValue.bytes[1] == bytes[1] &&
-               targetValue.bytes[2] == bytes[2] && targetValue.bytes[3] == bytes[3] {
-                // Already 0
+            let zero = leBytesFromFloat(0)
+            if targetValue.bytes.0 == zero.0 && targetValue.bytes.1 == zero.1 &&
+               targetValue.bytes.2 == zero.2 && targetValue.bytes.3 == zero.3 {
                 return true
             }
 
-            targetValue.bytes[0] = bytes[0]
-            targetValue.bytes[1] = bytes[1]
-            targetValue.bytes[2] = bytes[2]
-            targetValue.bytes[3] = bytes[3]
+            targetValue.bytes.0 = zero.0
+            targetValue.bytes.1 = zero.1
+            targetValue.bytes.2 = zero.2
+            targetValue.bytes.3 = zero.3
 
-            return writeWithRetry(targetValue)
+            return writeWithRetry(targetValue, maxAttempts: maxAttempts, delayMicros: delayMicros)
         }
     }
 
     public func setFanSpeed(_ id: Int, speed: Int) -> Bool {
-        guard let maxSpeed = self.getValue("F\(id)Mx") else { return false }
-        let targetSpeed = min(speed, Int(maxSpeed))
+        guard let maxSpeed = getValue(keyCode: SMCWellKnownKey.fanMax(id)) else { return false }
+        let minSpeed = Int(getValue(keyCode: SMCWellKnownKey.fanMin(id)) ?? 0)
+        let targetSpeed = min(max(speed, minSpeed), Int(maxSpeed))
 
-        var modeVal = SMCVal_t(fanModeKey(id))
+        var modeVal = SMCVal_t(keyCode: fanModeKeyCode(id))
         let modeResult = read(&modeVal)
         guard modeResult == kIOReturnSuccess else {
-            print("Error read fan mode: " + (String(cString: mach_error_string(modeResult), encoding: String.Encoding.ascii) ?? "unknown error"))
+            let desc = mach_error_string(modeResult).map { String(cString: $0) } ?? "unknown error"
+            fputs("Error read fan mode: \(desc)\n", stderr)
             return false
         }
-        if modeVal.bytes[0] != 1 {
+        if modeVal.bytes.0 != 1 {
             if !unlockFanControl(fanId: id) { return false }
         }
 
-        var result: kern_return_t = 0
-        var value = SMCVal_t("F\(id)Tg")
-
-        result = read(&value)
+        let targetCode = SMCWellKnownKey.fanTarget(id)
+        var value = SMCVal_t(keyCode: targetCode)
+        let result = read(&value)
         if result != kIOReturnSuccess {
-            print("Error read fan value: " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
+            let desc = mach_error_string(result).map { String(cString: $0) } ?? "unknown error"
+            fputs("Error read fan value: \(desc)\n", stderr)
             return false
         }
 
-        if value.dataType == "flt " {
-            let bytes = Float(targetSpeed).bytes
-            if value.bytes[0] == bytes[0] && value.bytes[1] == bytes[1] &&
-               value.bytes[2] == bytes[2] && value.bytes[3] == bytes[3] {
+        if value.dataType == SMCDataTypeCode.FLT {
+            let b = leBytesFromFloat(Float(targetSpeed))
+            if value.bytes.0 == b.0 && value.bytes.1 == b.1 &&
+               value.bytes.2 == b.2 && value.bytes.3 == b.3 {
                 return true
             }
-            value.bytes[0] = bytes[0]
-            value.bytes[1] = bytes[1]
-            value.bytes[2] = bytes[2]
-            value.bytes[3] = bytes[3]
-        } else if value.dataType == "fpe2" {
+            value.bytes.0 = b.0
+            value.bytes.1 = b.1
+            value.bytes.2 = b.2
+            value.bytes.3 = b.3
+        } else if value.dataType == SMCDataTypeCode.FPE2 {
             let b0 = UInt8(targetSpeed >> 6)
             let b1 = UInt8((targetSpeed << 2) ^ ((targetSpeed >> 6) << 8))
-            if value.bytes[0] == b0 && value.bytes[1] == b1 {
+            if value.bytes.0 == b0 && value.bytes.1 == b1 {
                 return true
             }
-            value.bytes[0] = b0
-            value.bytes[1] = b1
-            value.bytes[2] = UInt8(0)
-            value.bytes[3] = UInt8(0)
+            value.bytes.0 = b0
+            value.bytes.1 = b1
+            value.bytes.2 = 0
+            value.bytes.3 = 0
         }
 
         return writeWithRetry(value)
@@ -432,16 +468,15 @@ public class SMC {
 
     // MARK: - Apple Silicon Fan Control
 
-    private func smcError(_ operation: String, key: String, result: kern_return_t) -> String {
-        let errorDesc = String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"
-        return "[\(key)] \(operation) failed: \(errorDesc) (0x\(String(result, radix: 16)))"
+    private func smcError(_ operation: String, keyCode: UInt32, result: kern_return_t) -> String {
+        let errorDesc = mach_error_string(result).map { String(cString: $0) } ?? "unknown error"
+        return "[\(keyCode.toString())] \(operation) failed: \(errorDesc) (0x\(String(result, radix: 16)))"
     }
 
     private func writeWithRetry(_ value: SMCVal_t, maxAttempts: Int = 10, delayMicros: UInt32 = 50_000) -> Bool {
-        let mutableValue = value
         var lastResult: kern_return_t = kIOReturnSuccess
         for attempt in 0..<maxAttempts {
-            lastResult = write(mutableValue)
+            lastResult = write(value)
             if lastResult == kIOReturnSuccess {
                 return true
             }
@@ -449,93 +484,97 @@ public class SMC {
                 usleep(delayMicros)
             }
         }
-        print(smcError("write", key: value.key, result: lastResult))
+        fputs("\(smcError("write", keyCode: value.keyCode, result: lastResult))\n", stderr)
         return false
     }
 
     private func unlockFanControl(fanId: Int) -> Bool {
-        // Try direct mode write first (works on M5+ without Ftst)
-        let modeKey = fanModeKey(fanId)
-        var modeVal = SMCVal_t(modeKey)
+        let modeCode = fanModeKeyCode(fanId)
+        var modeVal = SMCVal_t(keyCode: modeCode)
         let modeRead = read(&modeVal)
         guard modeRead == kIOReturnSuccess else {
-            print(smcError("read", key: modeKey, result: modeRead))
+            fputs("\(smcError("read", keyCode: modeCode, result: modeRead))\n", stderr)
             return false
         }
-        if modeVal.bytes[0] == 1 {
+        if modeVal.bytes.0 == 1 {
             return true
         }
-        modeVal.bytes[0] = 1
+        modeVal.bytes.0 = 1
         if write(modeVal) == kIOReturnSuccess {
             return true
         }
 
         // Direct failed; try Ftst unlock (M1-M4)
-        var ftstVal = SMCVal_t("Ftst")
+        var ftstVal = SMCVal_t(keyCode: SMCWellKnownKey.fanTest)
         let ftstResult = read(&ftstVal)
         guard ftstResult == kIOReturnSuccess, ftstVal.dataSize > 0 else {
             return false
         }
 
-        if ftstVal.bytes[0] == 1 {
+        if ftstVal.bytes.0 == 1 {
             return retryModeWrite(fanId: fanId, maxAttempts: 20)
         }
 
-        ftstVal.bytes[0] = 1
-        if !writeWithRetry(ftstVal, maxAttempts: 100) {
+        ftstVal.bytes.0 = 1
+        if !writeWithRetry(ftstVal, maxAttempts: 20, delayMicros: 50_000) {
             return false
         }
 
-        // Wait for thermalmonitord to yield control
-        usleep(3_000_000)
-
-        return retryModeWrite(fanId: fanId, maxAttempts: 300)
+        return retryModeWrite(fanId: fanId, maxAttempts: 60)
     }
 
     private func retryModeWrite(fanId: Int, maxAttempts: Int) -> Bool {
-        let modeKey = fanModeKey(fanId)
-        var modeVal = SMCVal_t(modeKey)
+        let modeCode = fanModeKeyCode(fanId)
+        var modeVal = SMCVal_t(keyCode: modeCode)
         let result = read(&modeVal)
         guard result == kIOReturnSuccess else {
-            print(smcError("read", key: modeKey, result: result))
+            fputs("\(smcError("read", keyCode: modeCode, result: result))\n", stderr)
             return false
         }
-        if modeVal.bytes[0] == 1 {
+        if modeVal.bytes.0 == 1 {
             return true
         }
-        modeVal.bytes[0] = 1
+        modeVal.bytes.0 = 1
         return writeWithRetry(modeVal, maxAttempts: maxAttempts, delayMicros: 100_000)
     }
 
     public func resetFanControl() -> Bool {
-        var success = true
-        var hasFtst = false
-        var ftstVal = SMCVal_t("Ftst")
-        
+        guard let count = getValue(keyCode: SMCWellKnownKey.fanCount) else { return false }
+        let fanCount = Int(count)
+
+        var ftstVal = SMCVal_t(keyCode: SMCWellKnownKey.fanTest)
         let ftstReadResult = read(&ftstVal)
-        hasFtst = (ftstReadResult == kIOReturnSuccess && ftstVal.dataSize > 0)
-        
-        if hasFtst {
-            if ftstVal.bytes[0] != 1 {
-                ftstVal.bytes[0] = 1
-                if !writeWithRetry(ftstVal, maxAttempts: 100) {
-                    print("Failed to unlock Ftst for reset")
-                } else {
-                    usleep(1_000_000)
-                }
-            }
-        }
+        let hasFtst = (ftstReadResult == kIOReturnSuccess && ftstVal.dataSize > 0)
+        let wasFtstUnlocked = hasFtst && ftstVal.bytes.0 == 1
+        var ftstNeedsClear = false
 
-        guard let count = getValue("FNum") else { return false }
-        for i in 0..<Int(count) {
+        var failedFans: [Int] = []
+        for i in 0..<fanCount {
             if !setFanMode(i, mode: .automatic) {
-                success = false
+                failedFans.append(i)
             }
         }
 
-        if hasFtst {
-            ftstVal.bytes[0] = 0
-            if !writeWithRetry(ftstVal, maxAttempts: 100) {
+        var success = failedFans.isEmpty
+
+        if !failedFans.isEmpty && hasFtst && !wasFtstUnlocked {
+            ftstVal.bytes.0 = 1
+            if writeWithRetry(ftstVal, maxAttempts: 20, delayMicros: 50_000) {
+                ftstNeedsClear = true
+                success = true
+                for i in failedFans {
+                    if !setFanMode(i, mode: .automatic, maxAttempts: 40, delayMicros: 100_000) {
+                        success = false
+                    }
+                }
+            } else {
+                fputs("Failed to unlock Ftst for reset\n", stderr)
+            }
+        }
+
+        if wasFtstUnlocked || ftstNeedsClear {
+            ftstVal.bytes.0 = 0
+            if !writeWithRetry(ftstVal, maxAttempts: 20, delayMicros: 50_000) {
                 success = false
             }
         }
@@ -546,13 +585,10 @@ public class SMC {
     // MARK: - Low-Level connection methods
 
     private func read(_ value: UnsafeMutablePointer<SMCVal_t>) -> kern_return_t {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(unfairLock)
+        defer { os_unfair_lock_unlock(unfairLock) }
 
-        guard let keyCode = FourCharCode(fromString: value.pointee.key) else {
-            return kIOReturnBadArgument
-        }
-
+        let keyCode = value.pointee.keyCode
         var result: kern_return_t = 0
         var input = SMCKeyData_t()
         var output = SMCKeyData_t()
@@ -570,7 +606,7 @@ public class SMC {
             }
 
             let dataSize = output.keyInfo.dataSize
-            let dataType = output.keyInfo.dataType.toString()
+            let dataType = output.keyInfo.dataType
             if dataSize > 0 {
                 keyInfoCache[keyCode] = CachedKeyInfo(dataSize: dataSize, dataType: dataType)
             }
@@ -580,7 +616,6 @@ public class SMC {
         }
 
         input.data8 = SMCKeys.readBytes.rawValue
-
         result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
         if result != kIOReturnSuccess {
             return result
@@ -588,44 +623,38 @@ public class SMC {
 
         let copySize = min(Int(value.pointee.dataSize), 32)
         if copySize > 0 {
-            memcpy(&value.pointee.bytes, &output.bytes, copySize)
+            withUnsafeMutableBytes(of: &value.pointee.bytes) { dst in
+                withUnsafeBytes(of: &output.bytes) { src in
+                    if let dstBase = dst.baseAddress, let srcBase = src.baseAddress {
+                        memcpy(dstBase, srcBase, copySize)
+                    }
+                }
+            }
         }
         return kIOReturnSuccess
     }
 
     private func write(_ value: SMCVal_t) -> kern_return_t {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard let keyCode = FourCharCode(fromString: value.key) else {
-            return kIOReturnBadArgument
-        }
+        os_unfair_lock_lock(unfairLock)
+        defer { os_unfair_lock_unlock(unfairLock) }
 
         var input = SMCKeyData_t()
         var output = SMCKeyData_t()
 
-        input.key = keyCode
+        input.key = value.keyCode
         input.data8 = SMCKeys.writeBytes.rawValue
         input.keyInfo.dataSize = IOByteCount32(value.dataSize)
-        input.bytes = (value.bytes[0], value.bytes[1], value.bytes[2], value.bytes[3], value.bytes[4], value.bytes[5],
-                       value.bytes[6], value.bytes[7], value.bytes[8], value.bytes[9], value.bytes[10], value.bytes[11],
-                       value.bytes[12], value.bytes[13], value.bytes[14], value.bytes[15], value.bytes[16], value.bytes[17],
-                       value.bytes[18], value.bytes[19], value.bytes[20], value.bytes[21], value.bytes[22], value.bytes[23],
-                       value.bytes[24], value.bytes[25], value.bytes[26], value.bytes[27], value.bytes[28], value.bytes[29],
-                       value.bytes[30], value.bytes[31])
+        input.bytes = value.bytes
 
-        let result = self.call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
+        let result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
         if result != kIOReturnSuccess {
             return result
         }
 
-        if output.result != 0x00 {
-            return kIOReturnError
-        }
-
-        return kIOReturnSuccess
+        return output.result == 0x00 ? kIOReturnSuccess : kIOReturnError
     }
 
+    @inline(__always)
     private func call(_ index: UInt8, input: inout SMCKeyData_t, output: inout SMCKeyData_t) -> kern_return_t {
         if conn == 0 { return kIOReturnNotOpen }
         let inputSize = MemoryLayout<SMCKeyData_t>.stride

@@ -1,11 +1,11 @@
 import SwiftUI
 
-struct CompactSensorCard: View {
+struct CompactSensorCard: View, Equatable {
     let title: String
     let temp: Double?
     let iconName: String
     let color: Color
-    
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -17,7 +17,7 @@ struct CompactSensorCard: View {
                     .foregroundColor(.gray)
                     .font(.system(size: 11, weight: .medium))
             }
-            
+
             VStack(alignment: .leading, spacing: 2) {
                 if let t = temp {
                     Text(String(format: "%.1f°C", t))

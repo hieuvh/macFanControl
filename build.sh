@@ -2,12 +2,13 @@
 
 # Exit immediately if any command fails.
 set -euo pipefail
+shopt -s nullglob
 
 APP_NAME="macFanControl"
 APP_EXECUTABLE="macFanControl"
 HELPER_EXECUTABLE="smc-helper"
 BUILD_CONFIG="${BUILD_CONFIG:-release}"
-SIGNING_IDENTITY="${SIGNING_IDENTITY:-Apple Development: hvhorgz@gmail.com (T652GH995N)}"
+SIGNING_IDENTITY="${SIGNING_IDENTITY:-}"
 
 if [ "$BUILD_CONFIG" = "debug" ]; then
     SWIFT_OPT_FLAGS="${SWIFT_OPT_FLAGS:--Onone -g -DDEBUG}"
@@ -17,16 +18,28 @@ else
     STRIP_BINARIES="${STRIP_BINARIES:-1}"
 fi
 
-# Check if the identity exists, otherwise fallback to an available identity or ad-hoc
-if ! security find-identity -v -p codesigning | grep -q "$SIGNING_IDENTITY"; then
-    echo "Warning: Identity '$SIGNING_IDENTITY' not found."
-    AVAILABLE_IDENTITY=$(security find-identity -v -p codesigning | grep -E "Apple Development|Developer ID Application" | head -n 1 | awk -F'"' '{print $2}')
-    if [ -n "$AVAILABLE_IDENTITY" ]; then
-        echo "Using available identity: $AVAILABLE_IDENTITY"
-        SIGNING_IDENTITY="$AVAILABLE_IDENTITY"
-    else
-        echo "Falling back to ad-hoc signing."
-        SIGNING_IDENTITY="-"
+# Resolve signing identity dynamically (never hardcode personal identities)
+if [ "$SIGNING_IDENTITY" = "-" ]; then
+    echo "Using ad-hoc signing."
+else
+    VALID_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    if [ -n "$SIGNING_IDENTITY" ] && ! printf '%s\n' "$VALID_IDENTITIES" | grep -qF -- "$SIGNING_IDENTITY"; then
+        echo "Warning: Identity '$SIGNING_IDENTITY' not found."
+        SIGNING_IDENTITY=""
+    fi
+
+    if [ -z "$SIGNING_IDENTITY" ]; then
+        AVAILABLE_IDENTITY="$(printf '%s\n' "$VALID_IDENTITIES" | grep -E "Developer ID Application" | head -n 1 | awk -F'"' '{print $2}' || true)"
+        if [ -z "$AVAILABLE_IDENTITY" ]; then
+            AVAILABLE_IDENTITY="$(printf '%s\n' "$VALID_IDENTITIES" | grep -E "Apple Development" | head -n 1 | awk -F'"' '{print $2}' || true)"
+        fi
+        if [ -n "$AVAILABLE_IDENTITY" ]; then
+            echo "Using available identity: $AVAILABLE_IDENTITY"
+            SIGNING_IDENTITY="$AVAILABLE_IDENTITY"
+        else
+            echo "Falling back to ad-hoc signing."
+            SIGNING_IDENTITY="-"
+        fi
     fi
 fi
 
@@ -49,8 +62,7 @@ HELPER_SOURCES=(
 )
 
 APP_SOURCES=(
-    Core/SMC.swift
-    Core/SystemContextMonitor.swift
+    Core/*.swift
     Models/*.swift
     ViewModels/*.swift
     Views/*.swift
@@ -91,30 +103,39 @@ for arch in $ARCHS; do
 
     mkdir -p "$arch_dir"
 
-    echo "Compiling $HELPER_EXECUTABLE for $arch ($SWIFT_OPT_FLAGS)..."
+    echo "Compiling $HELPER_EXECUTABLE and $APP_EXECUTABLE in parallel for $arch ($SWIFT_OPT_FLAGS)..."
     # shellcheck disable=SC2086
     swiftc \
         $SWIFT_OPT_FLAGS \
         -Xlinker -dead_strip \
+        -Xlinker -dead_strip_dylibs \
         -target "$target" \
         -sdk "$SDK_PATH" \
         -o "$helper_output" \
-        "${HELPER_SOURCES[@]}"
+        -framework IOKit \
+        "${HELPER_SOURCES[@]}" &
+    helper_pid=$!
 
-    echo "Compiling $APP_EXECUTABLE for $arch ($SWIFT_OPT_FLAGS)..."
     # shellcheck disable=SC2086
     swiftc \
         $SWIFT_OPT_FLAGS \
         -Xlinker -dead_strip \
+        -Xlinker -dead_strip_dylibs \
         -parse-as-library \
         -target "$target" \
         -sdk "$SDK_PATH" \
         -o "$app_output" \
-        -framework Cocoa \
+        -framework AppKit \
         -framework SwiftUI \
+        -framework Charts \
         -framework IOKit \
+        -framework ServiceManagement \
         -framework UserNotifications \
-        "${APP_SOURCES[@]}"
+        "${APP_SOURCES[@]}" &
+    app_pid=$!
+
+    wait "$helper_pid"
+    wait "$app_pid"
 
     helper_slices+=("$helper_output")
     app_slices+=("$app_output")
@@ -212,21 +233,19 @@ vtool -show-build "$MACOS_DIR/$HELPER_EXECUTABLE" | grep "minos"
 
 # 7. Codesign app bundle and binaries
 echo "Codesigning app and binaries..."
-codesign --force --sign "$SIGNING_IDENTITY" --options runtime "$MACOS_DIR/$HELPER_EXECUTABLE"
-codesign --force --sign "$SIGNING_IDENTITY" --options runtime "$MACOS_DIR/$APP_EXECUTABLE"
-codesign --force --sign "$SIGNING_IDENTITY" --options runtime "$APP_DIR"
+CODESIGN_ARGS=(--force --sign "$SIGNING_IDENTITY")
+if [ "$SIGNING_IDENTITY" != "-" ]; then
+    CODESIGN_ARGS+=(--options runtime)
+fi
 
-# 8. Create DMG disk image
+codesign "${CODESIGN_ARGS[@]}" "$MACOS_DIR/$HELPER_EXECUTABLE"
+codesign "${CODESIGN_ARGS[@]}" "$MACOS_DIR/$APP_EXECUTABLE"
+codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+
+# 8. Package app bundle as ZIP
 echo "Packaging to ZIP..."
 rm -f "macFanControl.zip"
-rm -rf dist
-mkdir -p dist
-cp -R "$APP_DIR" dist/
-cd dist
-zip -ryq "../macFanControl.zip" "macFanControl.app"
-cd ..
-rm -rf dist
-
-echo "Codesigning ZIP is not strictly required, skipping..."
+ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "macFanControl.zip"
 
 echo "=== Build and Packaging Complete: 'macFanControl.zip' created successfully ==="

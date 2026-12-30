@@ -17,6 +17,17 @@ struct AuthorizationRequiredCard: View {
             Text(compact ? "Authorize to manage fans and read sensors." : "Authorize to manage fan speeds and read hardware sensors.")
                 .font(.system(size: compact ? 11 : 12))
                 .foregroundColor(.gray)
+
+            if let error = viewModel.errorMessage, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: compact ? 10 : 11))
+                    .foregroundColor(.red.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(compact ? 6 : 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.12))
+                    .cornerRadius(6)
+            }
             
             Button(action: { viewModel.authorize() }) {
                 Text("Authorize")

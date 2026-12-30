@@ -10,7 +10,7 @@ private final class FanRotationTracker {
         guard let prev = lastDate, speed > 0 else { return angle }
         // Clamp dt so resuming after pause/sleep never produces a sudden jump
         let dt = min(max(date.timeIntervalSince(prev), 0.0), 0.1)
-        // 1000 RPM -> 210 deg/sec (~3.5 deg/frame at 60Hz), identical on 60Hz and 120Hz displays
+        // 1000 RPM -> 210 deg/sec, identical on 60Hz and 120Hz displays
         let degreesPerSecond = max(speed, 200.0) * 0.21
         angle = (angle + degreesPerSecond * dt).truncatingRemainder(dividingBy: 360.0)
         return angle
@@ -18,19 +18,23 @@ private final class FanRotationTracker {
 }
 
 // MARK: - Animated Custom Vector Fan View
-struct SpinningFanView: View, Animatable {
-    var currentSpeed: Double
+/// Uses `TimelineView` directly without `Animatable` conformance so frame updates stay capped
+/// at `minimumInterval` (30 FPS) rather than triggering 120Hz `Animatable` body reconstructions.
+struct SpinningFanView: View, Equatable {
+    let currentSpeed: Double
     let maxSpeed: Double
-    var size: CGFloat = 80 // Default size for main app
+    var size: CGFloat = 80
     var isActive: Bool = true
-    var minimumInterval: Double? = 1.0 / 60.0
+    var minimumInterval: Double? = 1.0 / 30.0
     @State private var tracker = FanRotationTracker()
-    
-    var animatableData: Double {
-        get { currentSpeed }
-        set { currentSpeed = newValue }
+
+    static func == (lhs: SpinningFanView, rhs: SpinningFanView) -> Bool {
+        Int(lhs.currentSpeed) == Int(rhs.currentSpeed) &&
+        lhs.size == rhs.size &&
+        lhs.isActive == rhs.isActive &&
+        lhs.minimumInterval == rhs.minimumInterval
     }
-    
+
     var body: some View {
         TimelineView(.animation(minimumInterval: minimumInterval, paused: currentSpeed <= 0 || !isActive)) { timeline in
             let currentAngle = tracker.angle(at: timeline.date, speed: currentSpeed)
@@ -41,7 +45,14 @@ struct SpinningFanView: View, Animatable {
                 .foregroundStyle(Color.white.opacity(currentSpeed > 0 ? 0.8 : 0.3))
                 .frame(width: size, height: size)
                 .rotationEffect(.degrees(currentAngle))
-                .shadow(color: Color.teal.opacity(currentSpeed > 1000 ? 0.6 : 0), radius: currentSpeed > 3000 ? 6 : 2)
+        }
+        .background {
+            // Static lightweight halo avoids per-frame Core Animation shadow blur passes without shifting layout bounds
+            if currentSpeed > 1000 {
+                Circle()
+                    .fill(Color.teal.opacity(currentSpeed > 3000 ? 0.14 : 0.08))
+                    .frame(width: size * 1.18, height: size * 1.18)
+            }
         }
     }
 }

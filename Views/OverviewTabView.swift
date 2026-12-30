@@ -2,6 +2,7 @@ import SwiftUI
 
 struct OverviewTabView: View {
     @ObservedObject var viewModel: FanViewModel
+    @ObservedObject var telemetry: TelemetryState
     @State private var selectedChart: TriggerRule.SensorType?
     
     let sensorColumns = Array(repeating: GridItem(.flexible(), spacing: 16), count: 3)
@@ -14,7 +15,7 @@ struct OverviewTabView: View {
                 }
 
                 // Emergency Thermal Override Banner
-                if viewModel.isEmergencyOverrideActive {
+                if telemetry.isEmergencyOverrideActive {
                     HStack(spacing: 12) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 16))
@@ -23,7 +24,7 @@ struct OverviewTabView: View {
                             Text("Emergency Thermal Override Active")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(.white)
-                            if let reason = viewModel.emergencyReason {
+                            if let reason = telemetry.emergencyReason {
                                 Text("\(reason) — Fans locked to 100% until temperatures drop safely.")
                                     .font(.system(size: 11))
                                     .foregroundColor(.white.opacity(0.75))
@@ -49,11 +50,15 @@ struct OverviewTabView: View {
                 }
                 
                 // Hero Fans Section
-                if !viewModel.fans.isEmpty {
+                if !telemetry.snapshot.fans.isEmpty {
                     HStack(spacing: 24) {
-                        ForEach(viewModel.fans) { fan in
-                            HeroFanDial(fan: fan, viewModel: viewModel)
-                                .frame(maxWidth: 400)
+                        ForEach(telemetry.snapshot.fans) { fan in
+                            HeroFanDial(
+                                fan: fan,
+                                viewModel: viewModel,
+                                isActive: viewModel.isAppWindowVisible
+                            )
+                            .frame(maxWidth: 400)
                         }
                     }
                     .padding(.vertical, 4)
@@ -62,17 +67,20 @@ struct OverviewTabView: View {
                 // Sensors Section
                 LazyVGrid(columns: sensorColumns, spacing: 16) {
                     Button(action: { toggleChart(for: .cpu) }) {
-                        CompactSensorCard(title: "CPU", temp: viewModel.cpuTemp, iconName: "cpu", color: .orange)
+                        CompactSensorCard(title: "CPU", temp: telemetry.snapshot.cpuTemp, iconName: "cpu", color: .orange)
+                            .equatable()
                     }
                     .buttonStyle(PlainButtonStyle())
                     
                     Button(action: { toggleChart(for: .gpu) }) {
-                        CompactSensorCard(title: "GPU", temp: viewModel.gpuTemp, iconName: "gauge.with.needle", color: .indigo)
+                        CompactSensorCard(title: "GPU", temp: telemetry.snapshot.gpuTemp, iconName: "gauge.with.needle", color: .indigo)
+                            .equatable()
                     }
                     .buttonStyle(PlainButtonStyle())
                     
                     Button(action: { toggleChart(for: .battery) }) {
-                        CompactSensorCard(title: "Battery", temp: viewModel.batteryTemp, iconName: "battery.100.bolt", color: .green)
+                        CompactSensorCard(title: "Battery", temp: telemetry.snapshot.batteryTemp, iconName: "battery.100.bolt", color: .green)
+                            .equatable()
                     }
                     .buttonStyle(PlainButtonStyle())
                 }
@@ -81,7 +89,7 @@ struct OverviewTabView: View {
                 if let sensor = selectedChart {
                     TempHistoryChartView(
                         sensor: sensor,
-                        history: viewModel.tempHistory,
+                        history: telemetry.tempHistory,
                         onExportCSV: { viewModel.generateHistoryCSV() },
                         onClose: {
                             withAnimation {
@@ -104,12 +112,12 @@ struct OverviewTabView: View {
         HStack(spacing: 10) {
             // Power Source Badge
             HStack(spacing: 5) {
-                Image(systemName: viewModel.powerSource.iconName)
+                Image(systemName: telemetry.powerSource.iconName)
                     .font(.system(size: 10))
-                    .foregroundColor(viewModel.powerSource == .ac ? .green : .yellow)
-                Text(viewModel.powerSource.rawValue)
+                    .foregroundColor(telemetry.powerSource == .ac ? .green : .yellow)
+                Text(telemetry.powerSource.rawValue)
                     .font(.system(size: 11, weight: .medium))
-                if viewModel.isLowPowerMode {
+                if telemetry.isLowPowerMode {
                     Text("· Low Power")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(.yellow)
@@ -123,15 +131,15 @@ struct OverviewTabView: View {
             // macOS Thermal Pressure Badge
             HStack(spacing: 5) {
                 Circle()
-                    .fill(thermalColor(viewModel.thermalLevel))
+                    .fill(thermalColor(telemetry.thermalLevel))
                     .frame(width: 6, height: 6)
-                Text("Thermal: \(viewModel.thermalLevel.shortLabel)")
+                Text("Thermal: \(telemetry.thermalLevel.shortLabel)")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(viewModel.thermalLevel >= .serious ? thermalColor(viewModel.thermalLevel) : .white.opacity(0.85))
+                    .foregroundColor(telemetry.thermalLevel >= .serious ? thermalColor(telemetry.thermalLevel) : .white.opacity(0.85))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(viewModel.thermalLevel >= .serious ? thermalColor(viewModel.thermalLevel).opacity(0.15) : Color.white.opacity(0.05))
+            .background(telemetry.thermalLevel >= .serious ? thermalColor(telemetry.thermalLevel).opacity(0.15) : Color.white.opacity(0.05))
             .cornerRadius(8)
 
             // Active App-Aware Override Badge
@@ -154,12 +162,12 @@ struct OverviewTabView: View {
 
             // Quick Cool-Down Control
             if viewModel.isAuthorized {
-                if viewModel.coolDown.isActive {
+                if telemetry.coolDown.isActive {
                     HStack(spacing: 8) {
                         Image(systemName: "snowflake")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(.cyan)
-                        Text(viewModel.coolDown.statusText)
+                        Text(telemetry.coolDown.statusText)
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundColor(.cyan)
                         Button(action: { viewModel.stopCoolDown() }) {

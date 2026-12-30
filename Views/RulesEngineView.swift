@@ -121,8 +121,7 @@ struct RulesEngineView: View {
                         ForEach($viewModel.rules) { $rule in
                             RuleRowView(
                                 rule: $rule,
-                                currentSensorTemp: viewModel.getTempFor(sensor: rule.sensor),
-                                currentThermalLevel: viewModel.thermalLevel,
+                                telemetry: viewModel.telemetry,
                                 onDelete: {
                                     if let idx = viewModel.rules.firstIndex(where: { $0.id == rule.id }) {
                                         viewModel.rules.remove(at: idx)
@@ -177,8 +176,7 @@ struct RulesEngineView: View {
 // MARK: - Individual Rule Row (with Spike Filter, Power Condition, Thermal Pressure & Live Curve Chart)
 struct RuleRowView: View {
     @Binding var rule: TriggerRule
-    let currentSensorTemp: Double?
-    let currentThermalLevel: SystemThermalLevel
+    let telemetry: TelemetryState
     var onDelete: () -> Void
     
     private static let sustainOptions: [Int] = [0, 3, 5, 10, 15, 30]
@@ -283,9 +281,7 @@ struct RuleRowView: View {
                         .cornerRadius(6)
 
                         Spacer()
-                        Text("Now: \(currentThermalLevel.displayName)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(.gray)
+                        LiveThermalLabel(telemetry: telemetry)
                     }
 
                     HStack(spacing: 12) {
@@ -336,14 +332,14 @@ struct RuleRowView: View {
             } else {
                 VStack(spacing: 10) {
                     // Visual Mini Fan Curve Chart with Live Sensor Dot (quantized to 0.5°C to avoid jitter redraws)
-                    RuleCurveMiniChart(
+                    LiveRuleCurveChart(
+                        telemetry: telemetry,
+                        sensor: rule.sensor,
                         minTemp: rule.minTemp,
                         maxTemp: rule.maxTemp,
                         minSpeedPercent: rule.minSpeedPercent,
-                        maxSpeedPercent: rule.maxSpeedPercent,
-                        quantizedCurrentTemp: currentSensorTemp.map { ($0 * 2).rounded() / 2 }
+                        maxSpeedPercent: rule.maxSpeedPercent
                     )
-                    .equatable()
                     .padding(.leading, 40)
 
                     HStack(spacing: 10) {
@@ -411,6 +407,46 @@ struct RuleRowView: View {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.white.opacity(0.05), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - Scoped Live Telemetry Subviews (Isolate 1.5s Polling From Rule Sliders)
+private struct LiveThermalLabel: View {
+    @ObservedObject var telemetry: TelemetryState
+
+    var body: some View {
+        Text("Now: \(telemetry.thermalLevel.displayName)")
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundColor(.gray)
+    }
+}
+
+private struct LiveRuleCurveChart: View {
+    @ObservedObject var telemetry: TelemetryState
+    let sensor: TriggerRule.SensorType
+    let minTemp: Double
+    let maxTemp: Double
+    let minSpeedPercent: Double
+    let maxSpeedPercent: Double
+
+    private var currentTemp: Double? {
+        switch sensor {
+        case .cpu: return telemetry.snapshot.cpuTemp
+        case .gpu: return telemetry.snapshot.gpuTemp
+        case .battery: return telemetry.snapshot.batteryTemp
+        case .thermalPressure: return nil
+        }
+    }
+
+    var body: some View {
+        RuleCurveMiniChart(
+            minTemp: minTemp,
+            maxTemp: maxTemp,
+            minSpeedPercent: minSpeedPercent,
+            maxSpeedPercent: maxSpeedPercent,
+            quantizedCurrentTemp: currentTemp.map { ($0 * 2).rounded() / 2 }
+        )
+        .equatable()
     }
 }
 
